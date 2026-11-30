@@ -104,6 +104,7 @@ AUTO_FARM_STOP = 18000
 AUTO_FARM_STOP_EVENT = 20000
 AUTO_FARM_TASKS = ("Main", "Main2")
 AUTO_FARM_MAX_AGE = 7200
+AUTO_FARM_OIL_MAX = 25000
 _AUTO_FARM_EVENT = threading.Event()
 _AUTO_FARM_LOCK = threading.Lock()
 
@@ -195,6 +196,8 @@ def _resource_cutoff():
 
 
 def _res_index(record, cache, by_value):
+    if record.get("oil", 0) > 25000:
+        return
     cache.setdefault(record["config"], []).append(record)
     key = (record["config"], record["oil"], record["coin"])
     stamp = gg_resources.parse_time(record["time"])
@@ -1084,7 +1087,8 @@ def auto_farm_check(config_path, config_name, log_dir):
         _plog(f"auto farm config read failed: {error}")
         return None
     oil, age = _latest_oil(instance)
-    if oil is None or (age is not None and age > AUTO_FARM_MAX_AGE):
+    if (oil is None or oil > AUTO_FARM_OIL_MAX
+            or (age is not None and age > AUTO_FARM_MAX_AGE)):
         return None
     any_enabled = any(
         _scheduler_enabled(data, task)
@@ -1151,7 +1155,8 @@ def auto_farm_monitor_once(config_path, log_dir):
     except (OSError, ValueError):
         return state
     oil, age = _latest_oil(instance)
-    if oil is None or (age is not None and age > AUTO_FARM_MAX_AGE):
+    if (oil is None or oil > AUTO_FARM_OIL_MAX
+            or (age is not None and age > AUTO_FARM_MAX_AGE)):
         return state
     now = time.strftime("%Y-%m-%d %H:%M:%S")
     stop_threshold = auto_farm_stop_threshold()
@@ -1199,11 +1204,13 @@ def auto_farm_monitor_once(config_path, log_dir):
 
 
 def _auto_farm_loop(config_path, log_dir):
+    _plog("auto farm loop: started")
     if _load_auto_farm().get("active"):
         _AUTO_FARM_EVENT.set()
     while True:
         _AUTO_FARM_EVENT.wait()
         _AUTO_FARM_EVENT.clear()
+        _plog("auto farm loop: active monitoring started")
         while True:
             state = _load_auto_farm()
             if not state.get("active"):

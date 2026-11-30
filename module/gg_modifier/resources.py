@@ -46,6 +46,7 @@ _WRITE_LOCK = threading.RLock()
 _MAX_BYTES = 20 * 1024 * 1024
 _LAST_SNAPSHOT = {}
 _SNAPSHOT_INTERVAL = 600
+OIL_MAX = 25000
 
 
 def now_str():
@@ -127,7 +128,7 @@ def append_record(record):
         coin = int(record.get("coin") or 0)
     except (TypeError, ValueError):
         return False
-    if not record.get("config") or oil <= 0 or coin <= 0:
+    if not record.get("config") or oil <= 0 or oil > OIL_MAX or coin <= 0:
         return False
     entry = {
         "time": record.get("time") or now_str(),
@@ -170,6 +171,11 @@ def load_recent(limit=20000):
                 except ValueError:
                     continue
                 if isinstance(record, dict) and record.get("config"):
+                    try:
+                        if int(record.get("oil") or 0) > OIL_MAX:
+                            continue
+                    except (TypeError, ValueError):
+                        continue
                     rows.append(record)
     except OSError:
         pass
@@ -275,9 +281,9 @@ def _custom_ocr(image):
 def snapshot_from_device(config, device, config_name, source="goto_main"):
     """Use the current top-bar OCR after ALAS returns to the main page.
 
-    The standard ALAS OCR areas are stale on the current CN layout and cost
-    several failed screenshots per snapshot.  Use the custom areas first and
-    only fall back to the standard OCR if the custom areas fail.
+    The standard ALAS OCR works for oil; the custom areas are only a fallback
+    for the stale coin area.  Reject values above the in-game oil cap, because
+    a misread oil value must never trigger the auto-farm logic.
     """
     try:
         from module.logger import logger
@@ -295,17 +301,22 @@ def snapshot_from_device(config, device, config_name, source="goto_main"):
             except Exception:
                 time.sleep(1)
                 continue
-            oil, coin = _custom_ocr(device.image)
-            if oil <= 0 or coin <= 0:
-                try:
-                    from module.campaign.campaign_status import CampaignStatus
+            oil = coin = 0
+            try:
+                from module.campaign.campaign_status import CampaignStatus
 
-                    status = CampaignStatus(config=config, device=device)
-                    oil = status.get_oil(skip_first_screenshot=True)
-                    coin = status.get_coin(skip_first_screenshot=True)
-                except Exception:
-                    pass
-            if oil > 0 and coin > 0:
+                status = CampaignStatus(config=config, device=device)
+                oil = status.get_oil(skip_first_screenshot=True)
+                coin = status.get_coin(skip_first_screenshot=True)
+            except Exception:
+                pass
+            if oil <= 0 or oil > OIL_MAX or coin <= 0:
+                custom_oil, custom_coin = _custom_ocr(device.image)
+                if oil <= 0 or oil > OIL_MAX:
+                    oil = custom_oil
+                if coin <= 0:
+                    coin = custom_coin
+            if 0 < oil <= OIL_MAX and coin > 0:
                 record = {
                     "time": now_str(),
                     "config": config_name,

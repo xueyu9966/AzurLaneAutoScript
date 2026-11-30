@@ -379,3 +379,17 @@ class AutoFarmTests(unittest.TestCase):
         state = panel.auto_farm_monitor_once(self.config_path, self.log_dir)
         self.assertFalse(state["active"])
         self.assertTrue(self.states()["Main"] and self.states()["Main2"])
+
+    def test_does_not_start_when_oil_above_cap(self):
+        self.oil = 29999
+        state = panel.auto_farm_check(self.config_path, None, self.log_dir)
+        self.assertIsNone(state)
+        self.assertFalse(self.states()["Main"] or self.states()["Main2"])
+
+    def test_monitor_ignores_oil_above_cap(self):
+        self.enable_main()
+        self.start_state()
+        self.oil = 29999
+        state = panel.auto_farm_monitor_once(self.config_path, self.log_dir)
+        self.assertTrue(state["active"])
+        self.assertTrue(self.states()["Main"] and self.states()["Main2"])
