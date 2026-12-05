@@ -292,6 +292,41 @@ class RerunWatchTests(unittest.TestCase):
         self.assertEqual(uc.acknowledge(), [])
         self.assertEqual(self.watch(hubs=[hub, "碧蓝海事局幽影迷城·再现活动专题"])["pending"], [])
 
+    def test_select_pool_source(self):
+        """「自选轻量复刻」: a watched event joining the selectable pool."""
+        page = (
+            "[[2026年10月8日10:00港区改建|第一期]]可开启轻量化复刻的活动包含「起舞于天原之上」。\n"
+            "[[2026年12月3日10:00港区改建|第二期]]新增：'''「响彻于天穹之音」'''\n"
+            "==自选轻量复刻范围==\n"
+            "| 起舞于天原之上 || 响彻于天穹之音\n")
+        result = self.watch(texts={uc.SELECT_PAGE: page})
+        self.assertEqual(result["pending"], [])
+        self.assertEqual(uc.load_watch()["select_pool"],
+                         {"幽影迷城": False, "飓风与雾霭回廊": False})
+        # A later period adds a watched event; its dated line wins over the table row.
+        page += ("[[2027年1月21日10:00港区改建|第三期]]新增：'''「幽影迷城」'''\n"
+                 "| 起舞于天原之上 || 响彻于天穹之音 || 幽影迷城\n")
+        result = self.watch(texts={uc.SELECT_PAGE: page})
+        self.assertEqual(result["pending"], ["幽影迷城"])
+        self.assertEqual(result["detections"]["幽影迷城"]["evidence"],
+                         {"select": ["自选轻量复刻·第三期可选（2027-01-21）"]})
+        self.assertTrue(uc.load_watch()["select_pool"]["幽影迷城"])
+
+    def test_select_pool_ignores_history_and_undated_baseline(self):
+        self.seed(since="2026-12-10")
+        page = "[[2026年12月3日10:00港区改建|第二期]]新增：'''「飓风与雾霭回廊」'''\n"
+        # Dated before watching started: baseline only.
+        self.assertEqual(self.watch(texts={uc.SELECT_PAGE: page})["pending"], [])
+        # An undated mention of an event that was not listed last time still counts.
+        result = self.watch(texts={uc.SELECT_PAGE: page + "'''「幽影迷城」'''\n"})
+        self.assertEqual(result["pending"], ["幽影迷城"])
+        self.assertEqual(result["detections"]["幽影迷城"]["evidence"],
+                         {"select": ["自选轻量复刻：「幽影迷城」"]})
+        # The first look at an undated mention is only a baseline.
+        self.seed(since="2026-12-10")
+        self.assertEqual(
+            self.watch(texts={uc.SELECT_PAGE: "'''「幽影迷城」'''"})["pending"], [])
+
     def test_source_errors_keep_previous_detections(self):
         self.seed()
         with patch.object(uc, "_get_json", side_effect=self.api(
@@ -300,7 +335,7 @@ class RerunWatchTests(unittest.TestCase):
         with patch.object(uc, "_get_json", side_effect=OSError("network down")):
             result = uc.watch_reruns()
         self.assertEqual(result["pending"], ["幽影迷城"])
-        self.assertEqual(list(result["errors"]), ["wiki"])
+        self.assertEqual(list(result["errors"]), ["wiki", "select"])
 
     def test_check_updates_merges_watch_into_report(self):
         self.seed()

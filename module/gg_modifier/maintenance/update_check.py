@@ -10,7 +10,8 @@ On top of that, ``watch_reruns`` looks for re-runs (复刻) of watched events.
 The wiki names a re-run hub ``碧蓝海事局复刻<活动名>活动专题``, the update notice
 re-opens the event with ``开启…活动「<活动名>」`` (the notice itself does not
 always say 复刻), and ALAS adds a new ``event_YYYYMMDD_cn`` entry named
-``复刻<活动名>``.  Only evidence dated after an event entered the watch list
+``复刻<活动名>``.  More likely by now, the event simply joins the selectable
+pool of 「自选轻量复刻」, which the wiki lists on one page.  Only evidence dated after an event entered the watch list
 counts (``watching_since``), so the original run never reads as a re-run.  A hit
 is kept in ``event_watch.json`` and repeated in every maintenance report until
 the user acknowledges it.
@@ -39,6 +40,8 @@ DEFAULT_WATCH_EVENTS = ["幽影迷城", "飓风与雾霭回廊"]
 RERUN_MARKERS = ("复刻", "再现", "返场")
 HUB_PREFIX = "碧蓝海事局"
 NOTICE_WORD = "港区改建"
+SELECT_PAGE = "自选轻量复刻"
+PERIOD_RE = re.compile(r"\|第([一二三四五六七八九十\d]+)期\]\]")
 CAMPAIGN_KEY_RE = re.compile(r"^(event|raid|coalition)_\d{8}")
 OPENING_RE = re.compile(r"开启[^「」\n]{0,20}「([^」]+)」")
 WIKI_DAYS = 45
@@ -493,6 +496,46 @@ def wiki_notice_reruns(names, new_pages, since=None):
     return out
 
 
+def wiki_select_reruns(names, since=None, pool=None):
+    """Watched events that enter the selectable pool of 「自选轻量复刻」.
+
+    Since 2026-10 the game lets each player pick one earlier event for a light
+    re-run instead of re-running events one by one, and the wiki expects this to
+    replace ordinary re-runs, so this is how a watched event is most likely to
+    come back.  ALAS only dismisses the selection screen at login.  The wiki
+    lists every period's pool on one page; ``pool`` (updated in place)
+    remembers which watched events were already listed last time.
+    """
+    pool = {} if pool is None else pool
+    present = {name: False for name in names}
+    best = {}
+    for line in _wiki_text([SELECT_PAGE]).get(SELECT_PAGE, "").splitlines():
+        date = _notice_date(line)
+        period = PERIOD_RE.search(line)
+        for name in names:
+            if name not in line:
+                continue
+            present[name] = True
+            # A dated line is judged by that date; an undated one only by the
+            # event not having been listed last time.  The first look at an
+            # undated line is just the baseline.
+            fresh = date is not None and date >= _watched_since(since, name)
+            if not (fresh or (name in pool and not pool[name])):
+                continue
+            if period and date:
+                item = f"{SELECT_PAGE}·第{period.group(1)}期可选（{date.isoformat()}）"
+                rank = 3
+            else:
+                plain = re.sub(r"\s+", " ", _plain(line)).strip()
+                item = f"{SELECT_PAGE}：{plain[:60]}"
+                rank = 1 if date else 0
+            if rank > best.get(name, (-1, ""))[0]:
+                best[name] = (rank, item)
+    for name in names:
+        pool[name] = present[name]
+    return {name: [best[name][1]] if name in best else [] for name in names}
+
+
 def _iter_labels(node):
     if isinstance(node, dict):
         for key, value in node.items():
@@ -530,12 +573,16 @@ def load_watch():
     since = data.get("watching_since")
     if not isinstance(since, dict):
         since = {}
+    pool = data.get("select_pool")
+    if not isinstance(pool, dict):
+        pool = {}
     detections = data.get("detections")
     if not isinstance(detections, dict):
         detections = {}
     return {
         "events": [str(name) for name in events],
         "watching_since": {str(name): str(day) for name, day in since.items()},
+        "select_pool": {str(name): bool(listed) for name, listed in pool.items()},
         "detections": {
             name: entry for name, entry in detections.items() if isinstance(entry, dict)
         },
@@ -580,6 +627,18 @@ def watch_reruns(log=None):
             for name, items in result.items():
                 if items:
                     found[name][source] = items
+    pool = state.setdefault("select_pool", {})
+    for name in list(pool):
+        if name not in events:
+            del pool[name]
+    try:
+        result = wiki_select_reruns(events, since, pool)
+    except Exception as error:
+        errors["select"] = f"{type(error).__name__}: {error}"
+    else:
+        for name, items in result.items():
+            if items:
+                found[name]["select"] = items
     try:
         result = config_reruns(events, since)
     except Exception as error:
