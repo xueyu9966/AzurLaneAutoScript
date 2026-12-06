@@ -55,6 +55,7 @@ ROLE_TITLES = {
     "start-month-end": "月底维护 - 启动",
     "stop": "手动停止",
     "start": "手动启动",
+    "recover": "恢复报错停机的实例",
     "status": "状态",
 }
 
@@ -535,6 +536,38 @@ def request_auto_farm_check(cfg):
             state.get("armed"), state.get("last_oil")))
 
 
+def run_recovery(cfg, dry_run=False):
+    """Close the game and restart an instance that stopped on an error.
+
+    A task that keeps stopping the instance is turned off.  Rules and reasons
+    live in ``recovery``; this only wires in the device and ALAS access.
+    """
+    import types
+    from module.gg_modifier.maintenance.recovery import recover_instances
+
+    def start_instance(name):
+        set_instance(cfg, name, "start")
+        wait_instance(cfg, name, True)
+
+    def stop_game(serial, package):
+        run([cfg["Adb"], "connect", serial], timeout=15)
+        run([cfg["Adb"], "-s", serial, "shell", "am", "force-stop", package], timeout=20)
+
+    tools = types.SimpleNamespace(
+        journal_phase=lambda: load_state().get("phase"),
+        emulator_running=lambda: emulator_running(cfg),
+        api_ready=lambda: api_ready(cfg["ControlPort"]),
+        alive=lambda: active_instances(cfg),
+        serial=instance_serial,
+        stop_game=stop_game,
+        start_instance=start_instance,
+    )
+    try:
+        recover_instances(cfg, log, tools, dry_run=dry_run)
+    except (OSError, RuntimeError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
+        log("recover failed: {}: {}".format(type(error).__name__, error))
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser()
     parser.add_argument("role", choices=list(ROLE_TITLES))
@@ -573,7 +606,16 @@ def main(argv=None):
                             role, planned = retry_role, recovery
                 if role is None:
                     log("check only: scheduled={} now={}".format(planned, now))
+                    if not args.dry_run:
+                        with file_lock(LOCK_PATH, timeout=5):
+                            run_recovery(cfg)
                     return 0
+        if role == "recover":
+            log("--- recover | now={} dry_run={} ---".format(now, args.dry_run))
+            os.makedirs(DATA_DIR, exist_ok=True)
+            with file_lock(LOCK_PATH, timeout=5):
+                run_recovery(cfg, dry_run=args.dry_run)
+            return 0
         if role in SCHEDULE:
             planned = planned or nominal_time(role, now)
             if not due(role, planned, now) and not args.force:

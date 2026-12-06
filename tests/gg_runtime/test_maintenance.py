@@ -26,6 +26,7 @@ class MaintenanceTests(unittest.TestCase):
                 json.dumps({"Alas": {"Emulator": {"Serial": serial}}}), encoding="utf-8")
         self.vm_on = True
         self.calls = []
+        self.recoveries = []
         self.cfg = dict(m.DEFAULT_CONFIG, Serial="127.0.0.1:123", Instances=["paused"])
         mocks = patch.multiple(
             m, ALAS_ROOT=str(self.root), DATA_DIR=str(self.root),
@@ -33,9 +34,13 @@ class MaintenanceTests(unittest.TestCase):
             load_config=lambda: self.cfg, log=lambda line: None, gpu_memory=lambda: "test",
             api=self.api, manager_result=self.manager, ensure_webui=lambda cfg: True,
             adb_booted=lambda cfg: True, request_auto_farm_check=lambda cfg: None,
+            run_recovery=self.run_recovery,
         )
         mocks.start()
         self.addCleanup(mocks.stop)
+
+    def run_recovery(self, cfg, dry_run=False):
+        self.recoveries.append(dry_run)
 
     def api(self, path, params=None, **kwargs):
         if path == "/status":
@@ -64,6 +69,21 @@ class MaintenanceTests(unittest.TestCase):
         self.assertEqual(self.auto("2026-11-17 23:10", "2026-11-18 00:01"), 0)
         self.assertEqual(self.calls, [])
         self.assertEqual(m.load_state(), {})
+
+    def test_only_a_live_check_recovers_a_stopped_instance(self):
+        self.assertEqual(self.auto("2026-11-17 23:10", "2026-11-18 00:01"), 0)
+        self.assertEqual(self.recoveries, [False])
+        self.assertEqual(m.main(["auto", "--dry-run", "--scheduled-at", "2026-11-17 23:10",
+                                 "--now", "2026-11-17 23:11"]), 0)
+        self.assertEqual(self.recoveries, [False])
+        self.assertEqual(self.stop(), 0)
+        self.assertEqual(self.auto("2026-11-18 00:10"), 0)
+        self.assertEqual(self.recoveries, [False])
+
+    def test_explicit_recover_role(self):
+        self.assertEqual(m.main(["recover"]), 0)
+        self.assertEqual(m.main(["recover", "--dry-run"]), 0)
+        self.assertEqual(self.recoveries, [False, True])
 
     def test_delayed_stop_and_recovery_are_scoped_and_idempotent(self):
         self.assertEqual(self.auto("2026-11-17 23:50", "2026-11-18 00:01"), 0)
