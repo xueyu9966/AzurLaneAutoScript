@@ -59,6 +59,11 @@ ROLE_TITLES = {
     "status": "状态",
 }
 
+# ALAS keeps each task's fleet mood to itself.  The event stages use the same
+# ships as the event dailies, so their records miss the mood spent there and
+# read too high: after every stop they start again from zero, task -> fleets.
+MOOD_RESET = {"Event": (1, 2), "Event2": (1, 2)}
+
 
 def log(message):
     line = time.strftime("%Y-%m-%d %H:%M:%S ") + str(message)
@@ -421,6 +426,46 @@ def resolve_stop_intent(cfg, state):
         save_state(state)
 
 
+def reset_event_mood(cfg, names):
+    """Start the recorded fleet mood of the event stages from zero, now.
+
+    Only for instances that are stopped: ALAS would overwrite the file.
+    ALAS adds the mood recovered since the record time, so the record time
+    moves to now as well; the old value would be back within hours otherwise.
+    """
+    serial = normalized_serial(cfg["Serial"])
+    now = time.strftime("%Y-%m-%d %H:%M:%S")
+    for name in dict.fromkeys(names):
+        path = os.path.join(ALAS_ROOT, "config", name + ".json")
+        try:
+            if instance_serial(name) != serial:
+                continue
+            with open(path, encoding="utf-8-sig") as stream:
+                data = json.load(stream)
+            reset = []
+            for task, fleets in MOOD_RESET.items():
+                emotion = (data.get(task) or {}).get("Emotion")
+                values = ["Fleet{}Value".format(fleet) for fleet in fleets]
+                if not isinstance(emotion, dict) or not all(value in emotion for value in values):
+                    continue
+                reset.append("{} {} -> 0".format(task, [emotion[value] for value in values]))
+                for value in values:
+                    emotion[value] = 0
+                    emotion[value.replace("Value", "Record")] = now
+            if not reset:
+                continue
+            temp = path + ".gg-mood.tmp"
+            with open(temp, "w", encoding="utf-8") as stream:
+                json.dump(data, stream, ensure_ascii=False, indent=2)
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(temp, path)
+            log("event mood reset: {}: {}".format(name, "; ".join(reset)))
+        except (OSError, ValueError, KeyError, TypeError) as error:
+            log("event mood reset failed for {}: {}: {}".format(
+                name, type(error).__name__, error))
+
+
 def do_stop(cfg, role, cycle, now, dry_run=False):
     state = load_state()
     if state and state["cycle"] == cycle and state["phase"] in ("stopped", "restoring", "complete"):
@@ -452,6 +497,7 @@ def do_stop(cfg, role, cycle, now, dry_run=False):
         wait_instance(cfg, name, False)
     if target_instances(cfg):
         raise RuntimeError("a scheduler still uses the target VM; shutdown cancelled")
+    reset_event_mood(cfg, state["targets"] + (cfg.get("Instances") or []))
     if state["emulator_was_running"]:
         state["vm_requested"] = True
         save_state(state)

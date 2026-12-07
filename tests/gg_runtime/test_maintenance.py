@@ -160,6 +160,65 @@ class MaintenanceTests(unittest.TestCase):
         self.assertTrue(self.alive["other-vm"])
         self.assertNotIn(("VM", "launch"), self.calls)
 
+    def event_stages(self, name):
+        """Give an instance the event stages with recorded fleet mood."""
+        path = self.root / "config" / (name + ".json")
+        data = json.loads(path.read_text(encoding="utf-8"))
+        for task, first in (("Event", 150), ("Event2", 0)):
+            data[task] = {"Emotion": {
+                "Mode": "calculate", "Fleet1Value": first, "Fleet1Record": "2026-11-03 20:51:24",
+                "Fleet2Value": 94, "Fleet2Control": "prevent_green_face",
+            }}
+        data["Main"] = {"Emotion": {"Fleet1Value": 121, "Fleet1Record": "2026-11-17 18:14:30"}}
+        path.write_text(json.dumps(data), encoding="utf-8")
+
+    def mood(self, name, task):
+        data = json.loads((self.root / "config" / (name + ".json")).read_text(encoding="utf-8"))
+        return data[task]["Emotion"]
+
+    def test_stop_resets_the_recorded_mood_of_the_event_fleets(self):
+        for name in ("active", "paused", "other-vm"):
+            self.event_stages(name)
+        with patch.object(m, "log") as report:
+            self.assertEqual(self.stop(), 0)
+        self.assertTrue(any(
+            "event mood reset: active: Event [150, 94] -> 0; Event2 [0, 94] -> 0" in call[0][0]
+            for call in report.call_args_list))
+        # Stopped by the stop, or configured for this VM: both are stopped now.
+        for name in ("active", "paused"):
+            for task in ("Event", "Event2"):
+                emotion = self.mood(name, task)
+                for fleet in (1, 2):
+                    self.assertEqual(emotion["Fleet%dValue" % fleet], 0)
+                    age = dt.datetime.now() - dt.datetime.strptime(
+                        emotion["Fleet%dRecord" % fleet], "%Y-%m-%d %H:%M:%S")
+                    self.assertLess(abs(age.total_seconds()), 120)
+            # Other tasks keep the records ALAS made for them.
+            self.assertEqual(self.mood(name, "Main")["Fleet1Value"], 121)
+        # Another VM's instances are not ours to touch.
+        self.assertEqual(self.mood("other-vm", "Event")["Fleet1Value"], 150)
+        self.assertEqual(list((self.root / "config").glob("*.tmp")), [])
+
+    def test_mood_reset_needs_the_instances_stopped_and_survives_a_failed_shutdown(self):
+        self.event_stages("active")
+        with patch.object(m, "save_state", side_effect=OSError("disk full")):
+            self.assertEqual(self.stop(), 1)
+        self.assertEqual(self.mood("active", "Event")["Fleet1Value"], 150)
+        with patch.object(m, "shutdown_emulator", return_value=False):
+            self.assertEqual(self.stop(), 1)
+        self.assertEqual(self.mood("active", "Event")["Fleet1Value"], 0)
+        self.assertEqual(m.load_state()["instances"], ["active"])
+
+    def test_an_unreadable_instance_config_is_logged_and_the_stop_still_completes(self):
+        (self.root / "config" / "paused.json").write_text("{", encoding="utf-8")
+        self.event_stages("active")
+        with patch.object(m, "log") as report:
+            self.assertEqual(self.stop(), 0)
+        self.assertTrue(any("event mood reset failed for paused: JSONDecodeError" in call[0][0]
+                            for call in report.call_args_list))
+        self.assertEqual(self.mood("active", "Event")["Fleet1Value"], 0)
+        self.assertEqual(m.load_state()["phase"], "stopped")
+
     def test_partial_restore_keeps_only_unfinished_instances(self):
         self.alive["paused"] = True
         self.assertEqual(self.stop(), 0)
