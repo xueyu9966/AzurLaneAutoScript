@@ -105,6 +105,8 @@ AUTO_FARM_STOP_EVENT = 20000
 AUTO_FARM_TASKS = ("Main", "Main2")
 AUTO_FARM_MAX_AGE = 7200
 AUTO_FARM_OIL_MAX = 25000
+# Seconds between the monitor's own looks at the farm state.
+AUTO_FARM_POLL = 30
 _AUTO_FARM_EVENT = threading.Event()
 _AUTO_FARM_LOCK = threading.Lock()
 
@@ -1098,6 +1100,8 @@ def auto_farm_check(config_path, config_name, log_dir):
     with _AUTO_FARM_LOCK:
         state = _load_auto_farm()
         if state.get("active"):
+            # The monitor may have missed the start; wake it again.
+            _AUTO_FARM_EVENT.set()
             return state
         changed = False
         if state.get("last_oil") != oil:
@@ -1131,13 +1135,17 @@ def auto_farm_check(config_path, config_name, log_dir):
                     last_oil=oil, last_action="started",
                 )
                 changed = True
-                _AUTO_FARM_EVENT.set()
                 _plog(f"auto farm: started {existing} at oil={oil}")
         if changed:
             try:
                 _save_auto_farm(state)
             except OSError as error:
                 _plog(f"auto farm state write failed: {error}")
+            else:
+                # Only now is the start on disk.  The monitor reads the file the
+                # moment it wakes, and does nothing when it is not active.
+                if state.get("active"):
+                    _AUTO_FARM_EVENT.set()
         return state
 
 
@@ -1203,23 +1211,32 @@ def auto_farm_monitor_once(config_path, log_dir):
         return state
 
 
+def _auto_farm_tick(config_path, log_dir, monitoring):
+    """Watch a running farm for one round; returns whether one is running."""
+    if not _load_auto_farm().get("active"):
+        return False
+    if not monitoring:
+        _plog("auto farm loop: active monitoring started")
+    auto_farm_monitor_once(config_path, log_dir)
+    return True
+
+
 def _auto_farm_loop(config_path, log_dir):
     _plog("auto farm loop: started")
     if _load_auto_farm().get("active"):
         _AUTO_FARM_EVENT.set()
+    monitoring = False
     while True:
-        _AUTO_FARM_EVENT.wait()
+        # A start wakes the loop at once.  The timeout is the safety net: the
+        # loop looks at the state again by itself, so a signal that was lost,
+        # or a wake-up that still saw the previous state, cannot leave a farm
+        # unwatched.
+        _AUTO_FARM_EVENT.wait(AUTO_FARM_POLL)
         _AUTO_FARM_EVENT.clear()
-        _plog("auto farm loop: active monitoring started")
-        while True:
-            state = _load_auto_farm()
-            if not state.get("active"):
-                break
-            try:
-                auto_farm_monitor_once(config_path, log_dir)
-            except Exception as e:
-                _plog(f"auto farm monitor error: {type(e).__name__}: {e}")
-            time.sleep(30)
+        try:
+            monitoring = _auto_farm_tick(config_path, log_dir, monitoring)
+        except Exception as e:
+            _plog(f"auto farm monitor error: {type(e).__name__}: {e}")
 
 
 # ---------------- HTTP ----------------

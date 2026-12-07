@@ -393,3 +393,72 @@ class AutoFarmTests(unittest.TestCase):
         state = panel.auto_farm_monitor_once(self.config_path, self.log_dir)
         self.assertTrue(state["active"])
         self.assertTrue(self.states()["Main"] and self.states()["Main2"])
+
+    def event_recording_state_at_signal(self, seen):
+        class Event:
+            def set(self):
+                # What the monitor thread will read the moment it wakes.
+                seen.append(panel._load_auto_farm().get("active"))
+
+            def clear(self):
+                pass
+
+            def wait(self, timeout=None):
+                return True
+
+        return Event()
+
+    def test_start_wakes_the_monitor_only_after_the_state_is_saved(self):
+        seen = []
+        self.oil = 23200
+        with patch.object(panel, "_AUTO_FARM_EVENT", self.event_recording_state_at_signal(seen)):
+            state = panel.auto_farm_check(self.config_path, None, self.log_dir)
+        self.assertTrue(state["active"])
+        self.assertEqual(seen, [True])
+
+    def test_check_of_a_running_farm_wakes_the_monitor_again(self):
+        seen = []
+        self.enable_main()
+        self.start_state()
+        self.oil = 20000
+        with patch.object(panel, "_AUTO_FARM_EVENT", self.event_recording_state_at_signal(seen)):
+            state = panel.auto_farm_check(self.config_path, None, self.log_dir)
+        self.assertTrue(state["active"])
+        self.assertEqual(seen, [True])
+
+    def test_loop_watches_a_farm_whose_start_it_did_not_see(self):
+        self.enable_main()
+        # Woken before the start was on disk: nothing to watch yet.
+        self.assertFalse(panel._auto_farm_tick(self.config_path, self.log_dir, False))
+        self.start_state()
+        self.oil = 20000
+        # Its next look finds the farm and keeps watching it.
+        self.assertTrue(panel._auto_farm_tick(self.config_path, self.log_dir, False))
+        self.assertTrue(panel._auto_farm_tick(self.config_path, self.log_dir, True))
+        state = json.loads(Path(panel.AUTO_FARM_PATH).read_text(encoding="utf-8"))
+        self.assertEqual((state["active"], state["last_oil"]), (True, 20000))
+        started = [call for call in panel._plog.call_args_list
+                   if call[0][0] == "auto farm loop: active monitoring started"]
+        self.assertEqual(len(started), 1)
+
+    def test_loop_looks_again_by_itself(self):
+        waits = []
+
+        class StopLoop(BaseException):
+            pass
+
+        class Event:
+            def wait(self, timeout=None):
+                waits.append(timeout)
+                return False
+
+            def clear(self):
+                pass
+
+        with patch.object(panel, "_AUTO_FARM_EVENT", Event()), \
+                patch.object(panel, "_auto_farm_tick",
+                             side_effect=[False, True, StopLoop]) as tick:
+            with self.assertRaises(StopLoop):
+                panel._auto_farm_loop(self.config_path, self.log_dir)
+        self.assertEqual(waits, [panel.AUTO_FARM_POLL] * 3)
+        self.assertEqual([call[0][2] for call in tick.call_args_list], [False, False, True])
