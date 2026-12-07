@@ -10,6 +10,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from module.gg_modifier.maintenance import maintenance as m
+from module.gg_modifier.maintenance import update_check as uc
 from module.gg_modifier.maintenance import zcode_trigger
 
 
@@ -38,6 +39,10 @@ class MaintenanceTests(unittest.TestCase):
         )
         mocks.start()
         self.addCleanup(mocks.stop)
+        # The stop's update check would read the wiki and write the real report.
+        update = patch.object(uc, "check_updates", lambda cfg, log=None: None)
+        update.start()
+        self.addCleanup(update.stop)
 
     def run_recovery(self, cfg, dry_run=False):
         self.recoveries.append(dry_run)
