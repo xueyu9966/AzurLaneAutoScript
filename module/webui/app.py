@@ -101,10 +101,25 @@ fix_py37_subprocess_communicate()
 task_handler = TaskHandler()
 
 GG_PANEL_PORT = 22333
+_GG_PANEL_WATCHED = False
+
+
+def _gg_panel_watch() -> None:
+    """Nothing else restarts the panel when it dies: look once a minute."""
+    while True:
+        time.sleep(60)
+        try:
+            ensure_gg_panel()
+        except Exception as e:
+            logger.warning(f"GG panel watch failed: {e}")
 
 
 def ensure_gg_panel() -> None:
     """Start the local GG control panel if it is not already running."""
+    global _GG_PANEL_WATCHED
+    if not _GG_PANEL_WATCHED:
+        _GG_PANEL_WATCHED = True
+        threading.Thread(target=_gg_panel_watch, daemon=True).start()
     try:
         with socket.create_connection(("127.0.0.1", GG_PANEL_PORT), timeout=0.3):
             return
