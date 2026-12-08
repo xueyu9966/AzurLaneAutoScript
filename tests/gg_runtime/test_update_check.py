@@ -337,6 +337,23 @@ class RerunWatchTests(unittest.TestCase):
         self.assertEqual(result["pending"], ["幽影迷城"])
         self.assertEqual(list(result["errors"]), ["wiki", "select"])
 
+    def test_reminder_wording_tells_a_re_run_from_the_selectable_pool(self):
+        self.seed()
+        self.assertEqual(self.watch(texts={uc.SELECT_PAGE: ""})["reminders"], [])
+        page = "[[2027年1月21日10:00港区改建|第三期]]新增：'''「幽影迷城」'''\n"
+        # Only the pool page mentions it: that is an offer, not a re-run.
+        result = self.watch(texts={uc.SELECT_PAGE: page})
+        self.assertEqual(result["reminders"], [(
+            "【复刻提醒】幽影迷城 已进入自选轻量复刻可选池——首次发现 "
+            f"{result['detections']['幽影迷城']['first_seen']}"
+            "，依据：自选轻量复刻页：自选轻量复刻·第三期可选（2027-01-21）")])
+        # A wiki re-run page makes it a real re-run, and both sources are named.
+        line = self.watch(texts={uc.SELECT_PAGE: page},
+                          hubs=["碧蓝海事局复刻幽影迷城活动专题"])["reminders"][0]
+        self.assertTrue(line.startswith("【复刻提醒】幽影迷城 已检测到复刻——首次发现 "), line)
+        self.assertLess(line.index("碧蓝海事局复刻幽影迷城活动专题"),
+                        line.index("自选轻量复刻·第三期可选（2027-01-21）"))
+
     def test_check_updates_merges_watch_into_report(self):
         self.seed()
         with patch.object(uc, "current_event",
@@ -349,6 +366,8 @@ class RerunWatchTests(unittest.TestCase):
             report = uc.check_updates({"Instances": ["sample"]})
         self.assertEqual(report["status"], "ok")
         self.assertEqual(report["watch"]["pending"], ["飓风与雾霭回廊"])
+        self.assertTrue(report["watch"]["reminders"][0].startswith(
+            "【复刻提醒】飓风与雾霭回廊 已检测到复刻——首次发现 "))
         saved = json.loads(Path(uc.REPORT_PATH).read_text(encoding="utf-8"))
         self.assertEqual(saved["watch"]["pending"], ["飓风与雾霭回廊"])
 

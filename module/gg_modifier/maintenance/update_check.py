@@ -687,9 +687,42 @@ def watch_reruns(log=None):
         "pending_evidence": {
             name: pending_evidence(detections[name]) for name in pending
         },
+        "reminders": reminder_lines(pending, detections),
         "detections": {name: detections[name] for name in events if name in detections},
         "errors": errors,
     }
+
+
+SOURCE_LABELS = {
+    "wiki": "wiki 复刻页",
+    "announce": "港区改建公告",
+    "select": "自选轻量复刻页",
+    "config": "ALAS 配置",
+}
+
+
+def reminder_lines(pending, detections):
+    """One finished line per pending event, to be repeated until acknowledged."""
+    lines = []
+    for name in pending:
+        entry = detections.get(name) or {}
+        items = pending_evidence(entry)
+        sources = entry.get("evidence") or {}
+        if not items:
+            continue
+        # Being in the selectable pool is an offer, not a re-run of its own.
+        only_pool = set(items) <= set(sources.get("select") or [])
+        order = list(SOURCE_LABELS) + [source for source in sources if source not in SOURCE_LABELS]
+        evidence = "；".join(
+            f"{SOURCE_LABELS.get(source, source)}：{item}"
+            for source in order for item in sources.get(source) or []
+            if item in items
+        )
+        found = "已进入自选轻量复刻可选池" if only_pool else "已检测到复刻"
+        lines.append(
+            f"【复刻提醒】{name} {found}——首次发现 {entry.get('first_seen')}，依据：{evidence}"
+        )
+    return lines
 
 
 def acknowledge(name=None):
