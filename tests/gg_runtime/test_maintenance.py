@@ -1,4 +1,5 @@
 import datetime as dt
+import io
 import json
 from pathlib import Path
 import sqlite3
@@ -274,6 +275,23 @@ class MaintenanceTests(unittest.TestCase):
             self.assertTrue(any("dry_run=True" in call[0][0] for call in report.call_args_list))
         self.assertEqual(self.calls, [])
         self.assertEqual(m.load_state(), {})
+
+
+class AutoFarmCheckLogTests(unittest.TestCase):
+    def check(self, state):
+        reply = io.BytesIO(json.dumps({"ok": True, "state": state}).encode("utf-8"))
+        with patch.object(m.urllib.request, "urlopen", return_value=reply), \
+                patch.object(m, "log") as report:
+            m.request_auto_farm_check({"Instances": ["active"], "PanelPort": 22333})
+        return report.call_args[0][0]
+
+    def test_a_skipped_check_is_not_reported_as_idle(self):
+        line = self.check(None)
+        self.assertIn("not checked", line)
+        self.assertNotIn("idle", line)
+        self.assertIn("idle armed=True", self.check({"active": False, "armed": True}))
+        self.assertIn("active tasks=['Main']", self.check({
+            "active": True, "tasks": ["Main"], "stop_at": "x", "last_oil": 1}))
 
 
 class DeviceAndTriggerTests(unittest.TestCase):

@@ -577,9 +577,13 @@ def request_auto_farm_check(cfg):
     if state.get("active"):
         log("auto farm check: active tasks={} stop_at={} oil={}".format(
             state.get("tasks"), state.get("stop_at"), state.get("last_oil")))
-    else:
+    elif state:
         log("auto farm check: idle armed={} oil={}".format(
             state.get("armed"), state.get("last_oil")))
+    else:
+        # The panel skips the check when the emulator is off or it has no
+        # fresh oil reading; that says nothing about whether a farm is active.
+        log("auto farm check: not checked (emulator off or no fresh oil reading)")
 
 
 def run_recovery(cfg, dry_run=False):
