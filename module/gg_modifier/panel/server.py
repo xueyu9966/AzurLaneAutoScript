@@ -13,6 +13,7 @@ import argparse
 import bisect
 import datetime as dt
 import glob
+import hashlib
 import io
 import json
 import os
@@ -964,10 +965,29 @@ def orphan_guard_once(config_path, log_dir):
                 _plog(f"orphan cleanup {name} error: {entry['guard_error']}")
 
 
+def code_fingerprint():
+    """Hash of the panel's own code as it is on disk."""
+    digest = hashlib.sha1()
+    for name in ("panel/server.py", "alas_gg.py", "resources.py"):
+        try:
+            with open(os.path.join(MODULE_DIR, *name.split("/")), "rb") as stream:
+                digest.update(name.encode("utf-8"))
+                digest.update(stream.read())
+        except OSError:
+            pass
+    return digest.hexdigest()
+
+
 def _guard_loop(config_path, log_dir):
+    code = code_fingerprint()
     while True:
         try:
             orphan_guard_once(config_path, log_dir)
+            if code_fingerprint() != code:
+                # The ALAS WebUI brings the panel back within a minute, so a
+                # deployed fix does not wait for someone to restart it by hand.
+                _plog("panel code changed on disk, restarting")
+                os._exit(0)
         except Exception as e:
             _plog(f"orphan guard error: {type(e).__name__}: {e}")
         time.sleep(60)
@@ -1165,7 +1185,10 @@ def auto_farm_monitor_once(config_path, log_dir):
     oil, age = _latest_oil(instance)
     if (oil is None or oil > AUTO_FARM_OIL_MAX
             or (age is not None and age > AUTO_FARM_MAX_AGE)):
-        return state
+        # No usable reading: the oil limit waits for one, the time limit
+        # must not, or a farm could run past its stop for as long as the
+        # game shows no oil to read.
+        oil = None
     now = time.strftime("%Y-%m-%d %H:%M:%S")
     stop_threshold = auto_farm_stop_threshold()
     with _AUTO_FARM_LOCK:
@@ -1191,7 +1214,7 @@ def auto_farm_monitor_once(config_path, log_dir):
             )
             changed = True
             _plog(f"auto farm: stopped {tasks} at {state['stop_at']}")
-        elif oil <= stop_threshold:
+        elif oil is not None and oil <= stop_threshold:
             _disable_auto_farm_tasks(data, tasks)
             _write_instance_config(path, data)
             state.update(
@@ -1200,7 +1223,7 @@ def auto_farm_monitor_once(config_path, log_dir):
             )
             changed = True
             _plog(f"auto farm: stopped {tasks} at oil={oil} (threshold {stop_threshold})")
-        elif state.get("last_oil") != oil:
+        elif oil is not None and state.get("last_oil") != oil:
             state["last_oil"] = oil
             changed = True
         if changed:

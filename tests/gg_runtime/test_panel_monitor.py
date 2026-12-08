@@ -462,3 +462,51 @@ class AutoFarmTests(unittest.TestCase):
                 panel._auto_farm_loop(self.config_path, self.log_dir)
         self.assertEqual(waits, [panel.AUTO_FARM_POLL] * 3)
         self.assertEqual([call[0][2] for call in tick.call_args_list], [False, False, True])
+
+    def test_monitor_stops_at_the_time_without_a_fresh_oil_reading(self):
+        self.enable_main()
+        self.start_state(stop_at="2020-01-01 00:00:00")
+        stale = dt.datetime.now() - dt.timedelta(hours=3)
+        with patch.object(panel, "resource_state", return_value={
+                "latest": {"oil": 20000,
+                           "time": stale.strftime("%Y-%m-%d %H:%M:%S")}}):
+            state = panel.auto_farm_monitor_once(self.config_path, self.log_dir)
+        self.assertEqual(state["last_action"], "stopped_time")
+        self.assertFalse(self.states()["Main"] or self.states()["Main2"])
+        # No due time: a missing reading leaves the farm alone.
+        self.start_state()
+        self.enable_main()
+        with patch.object(panel, "resource_state", return_value={"latest": None}):
+            state = panel.auto_farm_monitor_once(self.config_path, self.log_dir)
+        self.assertTrue(state["active"])
+        self.assertTrue(self.states()["Main"] and self.states()["Main2"])
+
+
+class PanelCodeTests(unittest.TestCase):
+    def test_panel_exits_once_its_code_on_disk_changes(self):
+        class Exited(BaseException):
+            pass
+
+        with patch.object(panel, "orphan_guard_once") as guard, \
+                patch.object(panel, "_plog") as report, \
+                patch.object(panel.time, "sleep"), \
+                patch.object(panel, "code_fingerprint", side_effect=["a", "a", "b"]), \
+                patch.object(panel.os, "_exit", side_effect=Exited) as leave:
+            with self.assertRaises(Exited):
+                panel._guard_loop("config", "logs")
+        self.assertEqual(guard.call_count, 2)
+        self.assertEqual(leave.call_args[0][0], 0)
+        self.assertTrue(any("panel code changed" in call[0][0] for call in report.call_args_list))
+
+    def test_code_fingerprint_follows_the_panel_sources(self):
+        with tempfile.TemporaryDirectory() as folder:
+            for name in ("panel/server.py", "alas_gg.py"):
+                path = Path(folder) / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text("first", encoding="utf-8")
+            with patch.object(panel, "MODULE_DIR", folder):
+                before = panel.code_fingerprint()
+                (Path(folder) / "alas_gg.py").write_text("second", encoding="utf-8")
+                after = panel.code_fingerprint()
+        self.assertNotEqual(before, after)
+        self.assertEqual(len(after), 40)
