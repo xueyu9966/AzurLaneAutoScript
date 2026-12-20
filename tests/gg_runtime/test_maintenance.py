@@ -29,6 +29,7 @@ class MaintenanceTests(unittest.TestCase):
         self.vm_on = True
         self.calls = []
         self.recoveries = []
+        self.steps = []
         self.cfg = dict(m.DEFAULT_CONFIG, Serial="127.0.0.1:123", Instances=["paused"])
         mocks = patch.multiple(
             m, ALAS_ROOT=str(self.root), DATA_DIR=str(self.root),
@@ -36,7 +37,7 @@ class MaintenanceTests(unittest.TestCase):
             load_config=lambda: self.cfg, log=lambda line: None, gpu_memory=lambda: "test",
             api=self.api, manager_result=self.manager, ensure_webui=lambda cfg: True,
             adb_booted=lambda cfg: True, request_auto_farm_check=lambda cfg: None,
-            run_recovery=self.run_recovery,
+            run_recovery=self.run_recovery, collect_hard_stars=self.collect_hard,
         )
         mocks.start()
         self.addCleanup(mocks.stop)
@@ -45,8 +46,12 @@ class MaintenanceTests(unittest.TestCase):
         update.start()
         self.addCleanup(update.stop)
 
+    def collect_hard(self, cfg, now, dry_run=False, settle=False):
+        self.steps.append("settle" if settle else "swap")
+
     def run_recovery(self, cfg, dry_run=False):
         self.recoveries.append(dry_run)
+        self.steps.append("recover")
 
     def api(self, path, params=None, **kwargs):
         if path == "/status":
@@ -70,6 +75,18 @@ class MaintenanceTests(unittest.TestCase):
 
     def stop(self):
         return self.auto("2026-11-17 23:50")
+
+    def test_hard_stars_are_collected_around_the_nightly_cycle(self):
+        self.stop()
+        # Handed back for the night once the instances are stopped.
+        self.assertEqual(self.steps, ["settle"])
+        self.auto("2026-11-18 00:10")
+        # Swapped after the reset and before the instances read their settings.
+        self.assertEqual(self.steps, ["settle", "swap"])
+        self.assertEqual(self.calls[-1][0], "/start")
+        self.auto("2026-11-18 00:50")
+        # Looked at before an instance is recovered.
+        self.assertEqual(self.steps, ["settle", "swap", "swap", "recover"])
 
     def test_delayed_check_never_stops(self):
         self.assertEqual(self.auto("2026-11-17 23:10", "2026-11-18 00:01"), 0)

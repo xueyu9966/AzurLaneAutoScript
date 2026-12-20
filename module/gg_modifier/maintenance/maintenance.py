@@ -507,6 +507,7 @@ def do_stop(cfg, role, cycle, now, dry_run=False):
     save_state(state)
     log("stop confirmed: instances={} VM={}".format(state["instances"], state["vm"]))
     if not dry_run:
+        collect_hard_stars(cfg, now, settle=True)
         try:
             from module.gg_modifier.maintenance.update_check import check_updates
             check_updates(cfg, log)
@@ -549,6 +550,8 @@ def do_start(cfg, role, cycle, dry_run=False):
         hide_emulator_window(cfg)
     if names and not ensure_webui(cfg):
         raise RuntimeError("scheduler control API unavailable")
+    # After the daily reset, before the instances read their task settings.
+    collect_hard_stars(cfg, dt.datetime.now())
     for name in names:
         set_instance(cfg, name, "start")
         wait_instance(cfg, name, True)
@@ -586,6 +589,35 @@ def request_auto_farm_check(cfg):
         log("auto farm check: not checked (emulator off or no fresh oil reading)")
 
 
+def collect_hard_stars(cfg, now, dry_run=False, settle=False):
+    """Spend the daily hard sorties on a stage that lacks its three stars.
+
+    Rules and reasons live in ``hard_collect``.  A failure there must not
+    stop the maintenance.
+    """
+    try:
+        from module.gg_modifier.maintenance import hard_collect
+        if settle:
+            hard_collect.settle(cfg, log, now, dry_run)
+        else:
+            hard_collect.reconcile(cfg, log, now, dry_run)
+    except Exception as error:
+        log("hard collect failed: {}: {}".format(type(error).__name__, error))
+
+
+def attribute_stop(task, when):
+    """The name the recovery rules should know a stop by.
+
+    One inside a hard-stage swap belongs to the collection, not to the farm
+    task that was pointed at the stage.
+    """
+    try:
+        from module.gg_modifier.maintenance import hard_collect
+        return hard_collect.attribute(task, when)
+    except Exception:
+        return task
+
+
 def run_recovery(cfg, dry_run=False):
     """Close the game and restart an instance that stopped on an error.
 
@@ -603,15 +635,16 @@ def run_recovery(cfg, dry_run=False):
         run([cfg["Adb"], "connect", serial], timeout=15)
         run([cfg["Adb"], "-s", serial, "shell", "am", "force-stop", package], timeout=20)
 
-    tools = types.SimpleNamespace(
-        journal_phase=lambda: load_state().get("phase"),
-        emulator_running=lambda: emulator_running(cfg),
-        api_ready=lambda: api_ready(cfg["ControlPort"]),
-        alive=lambda: active_instances(cfg),
-        serial=instance_serial,
-        stop_game=stop_game,
-        start_instance=start_instance,
-    )
+        tools = types.SimpleNamespace(
+            journal_phase=lambda: load_state().get("phase"),
+            emulator_running=lambda: emulator_running(cfg),
+            api_ready=lambda: api_ready(cfg["ControlPort"]),
+            alive=lambda: active_instances(cfg),
+            serial=instance_serial,
+            stop_game=stop_game,
+            start_instance=start_instance,
+            attribute=attribute_stop,
+        )
     try:
         recover_instances(cfg, log, tools, dry_run=dry_run)
     except (OSError, RuntimeError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
@@ -656,6 +689,7 @@ def main(argv=None):
                             role, planned = retry_role, recovery
                 if role is None:
                     log("check only: scheduled={} now={}".format(planned, now))
+                    collect_hard_stars(cfg, now, args.dry_run)
                     if not args.dry_run:
                         with file_lock(LOCK_PATH, timeout=5):
                             run_recovery(cfg)
@@ -663,6 +697,8 @@ def main(argv=None):
         if role == "recover":
             log("--- recover | now={} dry_run={} ---".format(now, args.dry_run))
             os.makedirs(DATA_DIR, exist_ok=True)
+            if not args.dry_run:
+                collect_hard_stars(cfg, now)
             with file_lock(LOCK_PATH, timeout=5):
                 run_recovery(cfg, dry_run=args.dry_run)
             return 0

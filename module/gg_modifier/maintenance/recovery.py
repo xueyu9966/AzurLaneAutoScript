@@ -164,12 +164,19 @@ def recover_instances(cfg, log, tools, dry_run=False):
             log("recover: {} stopped on an error outside any task at {}: {}; leaving it".format(
                 name, when, detail[:140]))
             continue
-        times = recent_stops(name, task, now)
+        # A stop that belongs to something the task was pointed at, such as a
+        # hard-stage collection, is not counted against the task.
+        label = task
+        attribute = getattr(tools, "attribute", None)
+        if attribute is not None:
+            label = attribute(task, when)
+        times = recent_stops(name, label, now)
         # The open stop is the latest entry of today's log.
         count = len(times) or 1
-        disable = count >= DISABLE_AT and task not in PROTECTED_TASKS
-        log("recover: {} stopped on an error in `{}` at {} ({} in {}h): {}".format(
-            name, task, when, count, HISTORY_HOURS, detail[:140]))
+        disable = count >= DISABLE_AT and task not in PROTECTED_TASKS and label == task
+        log("recover: {} stopped on an error in `{}`{} at {} ({} in {}h): {}".format(
+            name, task, " during `{}`".format(label) if label != task else "",
+            when, count, HISTORY_HOURS, detail[:140]))
         if dry_run:
             log("recover: dry-run, would close the game and start {}{}".format(
                 name, " after disabling `{}`".format(task) if disable else ""))
@@ -183,7 +190,7 @@ def recover_instances(cfg, log, tools, dry_run=False):
             " (kept `{}`, other tasks depend on it)".format(task)
             if task in PROTECTED_TASKS and count >= DISABLE_AT else ""))
         record({"time": now.strftime("%Y-%m-%d %H:%M:%S"), "instance": name,
-                "task": task, "stopped_at": when, "count_72h": count,
+                "task": task, "cause": label, "stopped_at": when, "count_72h": count,
                 "disabled": bool(disable), "detail": detail[:300]})
         recoveries.append(name)
         alive.append(name)
