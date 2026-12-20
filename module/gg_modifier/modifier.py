@@ -54,8 +54,10 @@ DEFAULT_TASKS_ON = [
 
 # Tasks that read ship attributes / fleet power, or that modify ships.
 # They are restored even if they are accidentally added to "Tasks".
+# The daily hard sorties are not among them: they are farm runs like the
+# main stages, and the user wants them multiplied.
 SENSITIVE_TASKS = [
-    "Exercise", "Guild", "Daily", "Hard", "Meowfficer", "Awaken",
+    "Exercise", "Guild", "Daily", "Meowfficer", "Awaken",
     "Shipyard", "Tactical", "Hospital", "Restart", "Start", "GotoMain",
     "EventShop", "EventStory",
 ]
