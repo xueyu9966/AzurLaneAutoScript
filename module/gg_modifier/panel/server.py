@@ -14,6 +14,7 @@ import bisect
 import datetime as dt
 import glob
 import hashlib
+import http.client
 import io
 import json
 import os
@@ -32,6 +33,7 @@ MODULE_DIR = os.path.dirname(PANEL_DIR)
 ALAS_ROOT = os.path.abspath(os.path.join(MODULE_DIR, "..", ".."))
 sys.path.insert(0, MODULE_DIR)
 import alas_gg  # noqa: E402
+from task_rules import is_sensitive  # noqa: E402
 
 try:
     import resources as gg_resources  # noqa: E402
@@ -236,7 +238,10 @@ def _res_reload():
 def _res_tail(log_dir):
     cutoff = _resource_cutoff()
     added = 0
-    for path in gg_resources.log_files(days=2, log_dir=log_dir):
+    paths = gg_resources.log_files(days=2, log_dir=log_dir)
+    for expired in set(_RES_OFFSETS).difference(paths):
+        del _RES_OFFSETS[expired]
+    for path in paths:
         try:
             with open(path, "rb") as stream:
                 stat = os.fstat(stream.fileno())
@@ -247,21 +252,17 @@ def _res_tail(log_dir):
                 if stat.st_size == offset:
                     continue
                 stream.seek(offset)
-                data = stream.read()
+                name = gg_resources.config_from_path(path)
+                for end, text in gg_resources.log_blocks(stream):
+                    # Commit the offset and unmatched OCR half together only after
+                    # the entire block is durable. A failed write can be retried.
+                    pending = pending.copy()
+                    for row in gg_resources.parse_log_text(text, name, pending):
+                        if row["time"] >= cutoff and _res_append(row):
+                            added += 1
+                    _RES_OFFSETS[path] = (identity, end, pending)
         except FileNotFoundError:
             continue
-        # A writer may still be in the middle of a UTF-8 line.
-        complete = data.rfind(b"\n") + 1
-        if not complete:
-            continue
-        pending = pending.copy()
-        name = gg_resources.config_from_path(path)
-        rows = gg_resources.parse_log_text(data[:complete].decode("utf-8", errors="replace"), name, pending)
-        for row in rows:
-            if row["time"] >= cutoff and _res_append(row):
-                added += 1
-        # Advance only after all complete records have been persisted or deduplicated.
-        _RES_OFFSETS[path] = (identity, offset + complete, pending)
     return added
 
 
@@ -582,9 +583,59 @@ def latest_instance(log_dir, config_names):
     return best[0] if best else (config_names[0] if config_names else None)
 
 
+def log_revision(log_dir, state):
+    if state.get("log"):
+        try:
+            stat = os.stat(os.path.join(log_dir, state["log"]))
+            return (stat.st_ino, stat.st_size, stat.st_mtime_ns)
+        except OSError:
+            pass
+    return None
+
+
+def _scheduler_edge(stream, size, state):
+    # Most recent complete edge, without allocating the entire log tail or
+    # letting the previous wait leak into a later task. Bound scans on noisy logs.
+    pos, fragment = size, b""
+    floor = max(0, size - 2 * 1024 * 1024)
+    while pos > floor:
+        n = min(16384, pos - floor)
+        pos -= n
+        stream.seek(pos)
+        chunk = stream.read(n) + fragment
+        if pos + n == size:
+            chunk = chunk[:chunk.rfind(b"\n") + 1]
+        lines = chunk.split(b"\n")
+        fragment = lines.pop(0) if pos else b""
+        if len(fragment) > 16384:
+            fragment = b""
+        for raw in reversed(lines):
+            if b"Scheduler: " not in raw and b"Wait until " not in raw:
+                continue
+            line = raw.decode("utf-8", errors="replace")
+            start = RE_START.search(line)
+            wait = RE_WAIT.search(line)
+            if start:
+                state["task"] = start.group(1)
+                state["task_started_at"] = line[:23]
+            elif wait:
+                state["waiting"] = {"until": wait.group(1), "task": wait.group(2)}
+            else:
+                ended = RE_END.search(line)
+                if not ended:
+                    continue
+                state["last_task"] = ended.group(1)
+            state["edge_at"] = line[:23]
+            return
+
+
 def alas_state(log_dir, port, config_name=None):
     webui = port_open(port)
-    sched = scheduler_running(log_dir, config_name)
+    # Prefer the owning scheduler for display. The independent process check
+    # stays in place for guard decisions and as a fallback during startup.
+    sched = _instance_alive(config_name) if config_name else None
+    if sched is None:
+        sched = scheduler_running(log_dir, config_name)
     state = {
         "running": webui if sched is None else sched,
         "webui": webui,
@@ -599,30 +650,15 @@ def alas_state(log_dir, port, config_name=None):
         return state
     state["log"] = os.path.basename(path)
     try:
-        size = os.path.getsize(path)
-        with open(path, "rb") as f:
-            f.seek(max(0, size - 256 * 1024))
-            text = f.read().decode("utf-8", errors="replace")
+        with open(path, "rb") as stream:
+            stat = os.fstat(stream.fileno())
+            state["_revision"] = (stat.st_ino, stat.st_size, stat.st_mtime_ns)
+            _scheduler_edge(stream, stat.st_size, state)
     except OSError:
         return state
-    lines = text.splitlines()
-    seen_end = False
-    for line in reversed(lines):
-        m = RE_START.search(line)
-        if m:
-            if not seen_end:
-                state["task"] = m.group(1)
-            break
-        if RE_END.search(line):
-            seen_end = True
-    for line in reversed(lines):
-        m = RE_WAIT.search(line)
-        if m:
-            state["waiting"] = {"until": m.group(1), "task": m.group(2)}
-            break
     if sched is False:
         # Scheduler stopped: do not present the stale task as currently running.
-        state["last_task"] = state["task"] or (
+        state["last_task"] = state["task"] or state["last_task"] or (
             state["waiting"]["task"] if state["waiting"] else None
         )
         state["task"] = None
@@ -645,7 +681,7 @@ def memory_state(pid, multiplier, config_name=None):
     if config_name and isinstance(state, dict) and isinstance(state.get(config_name), dict):
         cand = state[config_name]
         if cand.get("pid") != pid:
-            # Selected instance has a stale entry (game restarted): unknown.
+            out["reason"] = "pid_changed"
             return out
         entry = cand
     else:
@@ -659,6 +695,7 @@ def memory_state(pid, multiplier, config_name=None):
     if entry:
         out["cached"] = True
         out["task"] = entry.get("task")
+        out["reported_at"] = entry.get("time")
         out["error"] = entry.get("error") or entry.get("guard_error")
         state_mode = entry.get("mode")
         if state_mode == "pending":
@@ -724,11 +761,13 @@ def game_pid(serial, package):
         pid = alas_gg.MemPatcher(serial=serial, package=package).get_pid()
     except Exception:
         pid = None
+    if len(_PID_CACHE) >= 16:
+        _PID_CACHE.clear()
     _PID_CACHE[key] = (now, pid)
     return pid
 
 
-def get_state(config_path, log_dir, alas_port, config_name=None):
+def get_state(config_path, log_dir, alas_port, config_name=None, compact=False):
     cfg = load_config(config_path)
     instances = list_instances(config_path)
 
@@ -745,9 +784,22 @@ def get_state(config_path, log_dir, alas_port, config_name=None):
         else (None, "com.bilibili.azurlane")
     )
     pid = game_pid(serial or alas_gg.DEFAULT_SERIAL, package)
+    sched = alas_state(log_dir, alas_port, config_name)
     mem = memory_state(pid, float(cfg["Multiplier"]), config_name) if pid else {
         "mode": "unknown", "value": None, "count": 0, "values": None, "cached": False,
+        "reason": "pid_unavailable",
     }
+    # The on-disk state and the scheduler log are separate writers. Check
+    # the edge again if the log advanced during this short sampling window.
+    if sched.get("_revision") != log_revision(log_dir, sched):
+        after = alas_state(log_dir, alas_port, config_name)
+        if (after.get("edge_at"), after["task"]) != (sched.get("edge_at"), sched["task"]):
+            after["crossed_edge"] = True
+        sched = after
+    sched.pop("_revision", None)
+    if compact:
+        return {"time": time.strftime("%Y-%m-%d %H:%M:%S"), "selected": config_name,
+                "memory": mem, "alas": sched, "config": cfg, "game": {"pid": pid}}
     return {
         "time": time.strftime("%Y-%m-%d %H:%M:%S"),
         "config": cfg,
@@ -761,7 +813,9 @@ def get_state(config_path, log_dir, alas_port, config_name=None):
             "serial": serial or alas_gg.DEFAULT_SERIAL,
         },
         "memory": mem,
-        "alas": alas_state(log_dir, alas_port, config_name),
+        "alas": sched,
+        "protected_tasks": sorted(t for t in set(TASK_DISPLAY).union(
+            cfg.get("Tasks", {}), *(tasks for tasks in TASK_GROUPS.values())) if is_sensitive(t)),
         "resources": resource_state(config_name),
         "task_groups": TASK_GROUPS,
         "task_names": TASK_DISPLAY,
@@ -968,7 +1022,7 @@ def orphan_guard_once(config_path, log_dir):
 def code_fingerprint():
     """Hash of the panel's own code as it is on disk."""
     digest = hashlib.sha1()
-    for name in ("panel/server.py", "alas_gg.py", "resources.py"):
+    for name in ("panel/server.py", "alas_gg.py", "resources.py", "task_rules.py"):
         try:
             with open(os.path.join(MODULE_DIR, *name.split("/")), "rb") as stream:
                 digest.update(name.encode("utf-8"))
@@ -1082,14 +1136,21 @@ def _disable_auto_farm_tasks(data, tasks):
 
 def _instance_alive(config_name):
     """Ask the ALAS control API whether this scheduler instance is alive."""
+    connection = http.client.HTTPConnection("127.0.0.1", 22334, timeout=1.5)
     try:
-        with urllib.request.urlopen(
-            "http://127.0.0.1:22334/status", timeout=3
-        ) as response:
-            data = json.loads(response.read().decode("utf-8"))
-        return bool((data.get("instances") or {}).get(config_name, {}).get("alive"))
+        connection.request("GET", "/status")
+        response = connection.getresponse()
+        if response.status != 200:
+            return None
+        data = json.loads(response.read(65536))
+        if data.get("ok") is not True:
+            return None
+        value = (data.get("instances") or {}).get(config_name, {}).get("alive")
+        return value if isinstance(value, bool) else None
     except Exception:
         return None
+    finally:
+        connection.close()
 
 
 def auto_farm_check(config_path, config_name, log_dir):
@@ -1299,7 +1360,9 @@ class Handler(BaseHTTPRequestHandler):
             qs = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
             config_name = (qs.get("config") or [None])[0]
             try:
-                self._json(200, get_state(self.config_path, self.log_dir, self.alas_port, config_name))
+                compact = qs.get("compact") == ["1"]
+                self._json(200, get_state(self.config_path, self.log_dir, self.alas_port,
+                                          config_name, compact=compact))
             except Exception as e:
                 self._json(500, {"error": f"{type(e).__name__}: {e}"})
             return
@@ -1372,19 +1435,8 @@ def main():
     Handler.alas_port = args.alas_port
     load_task_names(args.config)
 
-    # Warm the (slow) scheduler check in the background so the first page load
-    # does not wait for psutil.
-    def _warm():
-        try:
-            names = list_instances(args.config)
-            name = latest_instance(args.log_dir, names)
-            if name:
-                scheduler_running(args.log_dir, name)
-        except Exception:
-            pass
-
-    threading.Thread(target=_warm, daemon=True).start()
-
+    # The local scheduler API is authoritative for the display. Scanning all
+    # open files is only needed as a fallback, never as a startup warm-up.
     if not os.path.exists(args.config):
         save_config(args.config, DEFAULT_CONFIG)
 

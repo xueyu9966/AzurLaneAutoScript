@@ -157,6 +157,9 @@
       <button class="btn danger" id="btnRestore">立即还原</button>
       <button class="btn ghost" id="btnRefresh">刷新状态</button>
     </div>
+    <div class="hint" style="margin-top:10px">
+      半自动点击（Daemon）始终手控。用上方按钮修改或还原倍率，进入、运行和退出时均保留你的设置。大世界半自动单独处理。
+    </div>
   </section>
 
   <section class="card">
@@ -247,6 +250,7 @@ let draftTasks = {};
 let selectedConfig = "";
 let currentSettings = {};
 let refreshSeq = 0;
+let refreshController = null;
 
 function toast(msg, kind = "") {
   const el = $("toast");
@@ -354,7 +358,7 @@ function renderStatus(s) {
 
   const m = s.memory || {};
   const memEl = $("stMem");
-  memEl.title = m.error || "";
+  memEl.title = m.error || (m.reported_at ? "上次状态记录 " + m.reported_at : "");
   if (m.mode === "applied") {
     memEl.textContent = "已修改 · " + m.value;
     memEl.className = "value good";
@@ -371,13 +375,18 @@ function renderStatus(s) {
     memEl.textContent = "状态不一致（需检查）";
     memEl.className = "value warn";
   } else {
-    memEl.textContent = "未知（尚未扫描）";
+    memEl.textContent = m.reason === "pid_changed" ? "游戏已重启，等待新状态"
+      : m.reason === "pid_unavailable" ? "暂未取得游戏进程" : "暂无当前状态";
     memEl.className = "value dim";
   }
 
   const a = s.alas || {};
-  $("stAlas").textContent = a.running ? "运行中" : "未运行";
-  $("stAlas").className = "value " + (a.running ? "good" : "dim");
+  if (m.mode === "applied" && (a.crossed_edge || !a.task)) {
+    memEl.textContent += a.crossed_edge ? " · 切换待核" : " · 无任务，待核对";
+    memEl.className = "value warn";
+  }
+  $("stAlas").textContent = a.scheduler_known === false ? "调度状态未知" : (a.running ? "运行中" : "未运行");
+  $("stAlas").className = "value " + (a.scheduler_known === false ? "warn" : (a.running ? "good" : "dim"));
 
   const c = s.config || {};
   const guards = [];
@@ -388,20 +397,24 @@ function renderStatus(s) {
   $("dryPill").style.display = c.DryRun ? "" : "none";
 
   let task = "空闲";
-  if (!a.running) task = "调度未运行";
+  if (a.scheduler_known === false) task = "等待调度状态";
+  else if (!a.running) task = "调度未运行";
+  else if (/^(daemon|半自动点击)$/i.test(a.task || "")) task = "半自动点击 · 倍率手控";
   else if (a.task) task = "执行中：" + taskDisplay(a.task);
   else if (a.waiting) task = "等待 " + taskDisplay(a.waiting.task) + " @ " + a.waiting.until;
   $("stTask").textContent = task;
+  $("stTask").title = a.edge_at ? "最近调度记录 " + a.edge_at : "";
   $("stTask").className = "value " + (a.task ? "warn" : (a.running ? "dim" : "bad"));
 
   $("stAddr").textContent = m.count ? (m.count + " 个地址" + (m.cached ? "" : "（缓存失效）")) : "—";
   $("stTime").textContent = s.time || "—";
+  $("stTime").title = m.reported_at ? "状态记录时间 " + m.reported_at : "尚无状态时间";
   $("configPath").textContent = s.config_path || "";
 }
 
 const EXCLUDE_TASKS = new Set([
   "Alas", "General", "Restart", "EventGeneral", "OpsiGeneral", "IslandGeneral",
-  "Benchmark", "GameManager", "AzurLaneUncensored", "Daemon",
+  "Benchmark", "GameManager", "AzurLaneUncensored",
 ]);
 
 function fillForm(cfg) {
@@ -426,10 +439,15 @@ function groupTasks() {
   const used = new Set();
   const out = [];
   for (const [g, arr] of Object.entries(groups)) {
-    const items = arr.filter((t) => !EXCLUDE_TASKS.has(t));
+    const items = arr.filter((t) => t !== "Daemon" && !EXCLUDE_TASKS.has(t));
     items.forEach((t) => used.add(t));
     if (items.length) out.push([g, items]);
   }
+  // Daemon has a fixed manual policy even if old settings include it in Tasks.
+  const sortie = out.find(([label]) => label === "出战/活动");
+  if (sortie) sortie[1].unshift("Daemon");
+  else out.unshift(["出战/活动", ["Daemon"]]);
+  used.add("Daemon");
   const extra = Object.keys(names).filter((t) => !used.has(t) && !EXCLUDE_TASKS.has(t));
   if (extra.length) out.push(["其他", extra]);
   return out;
@@ -444,6 +462,12 @@ function renderTaskList() {
   }
   box.innerHTML = groups.map(([g, arr], gi) => {
     const rows = arr.map((t) => {
+      if (t === "Daemon") {
+        return `<div class="task-row" data-policy="manual" data-search="半自动点击 daemon 手动 手控">
+          <div class="task-label"><span class="t-name">半自动点击</span><span class="t-orig">Daemon</span></div>
+          <strong class="hint">倍率手控</strong>
+        </div>`;
+      }
       const display = taskDisplay(t);
       const search = (display + " " + t).toLowerCase();
       return `<div class="task-row" data-search="${esc(search)}">
@@ -462,11 +486,21 @@ function renderTaskList() {
 }
 
 function updateCounts() {
+  const guarded = new Set($("protectSensitive").checked && state ? state.protected_tasks || [] : []);
   document.querySelectorAll(".task-group").forEach((g) => {
     const boxes = g.querySelectorAll("input[data-task]");
     const on = [...boxes].filter((b) => b.checked).length;
+    let protectedOn = 0;
+    for (const b of boxes) {
+      const blocked = guarded.has(b.dataset.task);
+      if (blocked && b.checked) protectedOn++;
+      const label = b.closest(".task-row").querySelector(".t-orig");
+      label.textContent = b.dataset.task + (blocked ? " · 强制还原" : "");
+    }
     const c = g.querySelector(".g-count");
-    if (c) c.textContent = on + "/" + boxes.length + " 开启";
+    const manual = g.querySelectorAll('[data-policy="manual"]').length;
+    if (c) c.textContent = [boxes.length ? on + "/" + boxes.length + " 勾选" : "",
+      protectedOn ? protectedOn + " 项受保护" : "", manual ? manual + " 项手控" : ""].filter(Boolean).join(" · ");
   });
 }
 
@@ -479,7 +513,9 @@ function updateExpandLabel() {
 function collectConfig() {
   const mode = document.querySelector('input[name="mode"]:checked');
   const tasks = {};
-  for (const [t, v] of Object.entries(draftTasks)) if (v) tasks[t] = true;
+  for (const [t, v] of Object.entries(draftTasks)) {
+    if (v && !["daemon", "半自动点击"].includes(t.toLowerCase().replace(/[_ ]/g, ""))) tasks[t] = true;
+  }
   const bind = $("bindInstance").checked;
   return {
     version: 4,
@@ -528,9 +564,12 @@ function renderInstances(s) {
 
 async function refresh() {
   const seq = ++refreshSeq;
+  if (refreshController) refreshController.abort();
+  const controller = refreshController = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 20000);
   try {
     const url = "/api/state" + (selectedConfig ? "?config=" + encodeURIComponent(selectedConfig) : "");
-    const s = await api(url);
+    const s = await api(url, { signal: controller.signal });
     if (seq !== refreshSeq) return;
     state = s;
     renderStatus(s);
@@ -546,6 +585,11 @@ async function refresh() {
     if (seq !== refreshSeq) return;
     $("conn").textContent = "连接失败";
     $("conn").className = "pill off";
+    $("stMem").textContent = "连接中断，状态待刷新";
+    $("stMem").className = "value warn";
+  } finally {
+    clearTimeout(timeout);
+    if (controller === refreshController) refreshController = null;
   }
 }
 
@@ -618,6 +662,7 @@ $("instanceSelect").addEventListener("change", () => {
   refresh();
 });
 $("bindInstance").addEventListener("change", updateBindHint);
+$("protectSensitive").addEventListener("change", updateCounts);
 $("btnApply").addEventListener("click", () => doAction("apply"));
 $("btnRestore").addEventListener("click", () => doAction("restore"));
 $("btnRefresh").addEventListener("click", refresh);
@@ -659,7 +704,7 @@ refresh();
 document.addEventListener("visibilitychange", () => {
   if (!document.hidden) refresh();
 });
-setInterval(() => { if (!busy && !document.hidden) refresh(); }, 5000);
+setInterval(() => { if (!busy && !refreshController && !document.hidden) refresh(); }, 5000);
 </script>
 </body>
 </html>

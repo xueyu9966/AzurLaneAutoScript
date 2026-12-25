@@ -63,6 +63,75 @@ class SafetyTests(unittest.TestCase):
             device.assert_not_called()
 
 
+class ManualDaemonTests(unittest.TestCase):
+    def test_only_regular_daemon_is_manual_in_all_modes(self):
+        for mode in ("auto", "always_on", "always_off"):
+            cfg = {"Mode": mode, "Tasks": {"Daemon": True, "OpsiDaemon": True}}
+            for name in ("daemon", "Daemon", "半自动点击"):
+                with self.subTest(mode=mode, command=name):
+                    self.assertIsNone(modifier.decide(name, cfg))
+            for name in ("OpsiDaemon", "opsi_daemon", "Exercise"):
+                self.assertEqual(modifier.decide(name, cfg), "restore")
+        cfg = {"Mode": "auto", "Tasks": {"Main3": True, "Hard": True}}
+        for name in ("Main3", "Hard"):
+            self.assertEqual(modifier.decide(name, cfg), "apply")
+        self.assertEqual(modifier.decide("AnotherDaemon", cfg), "restore")
+
+    def test_manual_session_leaves_existing_and_new_values_alone(self):
+        previous = Mock(config_name="sample")
+        callback = Mock(return_value=17)
+        obj = object()
+        with patch.multiple(modifier, _CURRENT_TASK=None, _CURRENT_CONFIG=None,
+                            _WATCHDOG=previous), \
+                patch.object(modifier, "load_config", return_value={"Enable": True, "Multiplier": 1}) as config, \
+                patch.object(modifier, "_read_state") as read, \
+                patch.object(modifier, "_write_state") as write, \
+                patch.object(modifier, "_patcher") as device, \
+                patch.object(modifier, "_restore") as revert, \
+                patch.object(modifier, "_apply") as change, \
+                patch.object(modifier, "_start_watchdog") as start, \
+                patch.object(modifier, "_install_midtask_hooks") as install, \
+                patch.object(modifier, "_restore_for_midtask") as restore, \
+                patch.object(modifier, "_apply_after_midtask") as apply:
+            read.return_value = {"sample": {"mode": "applied", "manual": True}}
+            result = modifier.on_task_start("sample", "daemon")
+            self.assertTrue(result["ok"])
+            self.assertIsNone(result["action"])
+            previous.stop.assert_called_once_with()
+            self.assertIsNone(modifier._WATCHDOG)
+            # A handler can still have an existing wrapper in a reused worker.
+            self.assertEqual(modifier._run_midtask(obj, callback, 1, flag=True), 17)
+            callback.assert_called_once_with(obj, 1, flag=True)
+            read.return_value["sample"]["value"] = 7
+            modifier.on_task_end("sample", "daemon")
+            self.assertIsNone(modifier._CURRENT_TASK)
+            for action in (config, read, write, device, revert, change, start, install, restore, apply):
+                action.assert_not_called()
+
+    def test_disabled_modifier_does_not_clean_up_daemon(self):
+        with patch.multiple(modifier, _CURRENT_TASK=None, _CURRENT_CONFIG=None,
+                            _WATCHDOG=None), \
+                patch.object(modifier, "load_config", return_value={"Enable": False}), \
+                patch.object(modifier, "_safe_restore_if_applied") as restore, \
+                patch.object(modifier, "_read_state") as read:
+            try:
+                modifier.on_task_start("sample", "Daemon")
+            finally:
+                modifier.on_task_end("sample", "Daemon")
+            restore.assert_not_called()
+            read.assert_not_called()
+
+    def test_daemon_watchdog_exits_without_device_access(self):
+        watcher = modifier._TaskWatchdog("sample", "daemon", "restore", 1)
+        with patch.object(modifier, "_patcher") as device, \
+                patch.object(modifier, "load_config") as config:
+            for cfg in ({"Enable": False}, {"Instance": "other"}, {"Mode": "always_on"}):
+                config.return_value = cfg
+                self.assertEqual(watcher._desired_now(cfg), (None, True))
+                self.assertTrue(watcher._tick()[1])
+            device.assert_not_called()
+
+
 class ResourceTests(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()

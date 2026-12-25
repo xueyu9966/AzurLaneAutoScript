@@ -2,7 +2,10 @@
 
 Reads ./config/gg_modifier/settings.json (shared with the control panel).
 
-Modes:
+Regular Daemon (半自动点击) leaves the multiplier entirely to the user,
+including task entry, retirement/enhancement and exit. OpsiDaemon is separate.
+
+Modes for other tasks:
     always_on   - ensure applied before every task
     always_off  - ensure restored before every task
     auto        - per-task switches; Tasks[name] == true -> apply,
@@ -37,6 +40,7 @@ import time
 
 from module.logger import logger
 from . import alas_gg
+from .task_rules import SENSITIVE_TASKS, SENSITIVE_PREFIXES, normalize as _norm, is_sensitive
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ALAS_ROOT = os.path.abspath(os.path.join(HERE, "..", ".."))
@@ -51,17 +55,6 @@ DEFAULT_TASKS_ON = [
     "Main", "Main2", "Main3",
     "Event", "Event2", "EventA", "EventB", "EventC", "EventD", "EventSp",
 ]
-
-# Tasks that read ship attributes / fleet power, or that modify ships.
-# They are restored even if they are accidentally added to "Tasks".
-# The daily hard sorties are not among them: they are farm runs like the
-# main stages, and the user wants them multiplied.
-SENSITIVE_TASKS = [
-    "Exercise", "Guild", "Daily", "Meowfficer", "Awaken",
-    "Shipyard", "Tactical", "Hospital", "Restart", "Start", "GotoMain",
-    "EventShop", "EventStory",
-]
-SENSITIVE_PREFIXES = ["Opsi", "Raid", "Coalition"]
 
 WATCHDOG_INTERVAL = 15.0       # seconds between checks
 WATCHDOG_MAX_BACKOFF = 120.0   # seconds, after repeated failures
@@ -86,13 +79,6 @@ DEFAULT_CONFIG = {
 class GGModifierUnsafeError(RuntimeError):
     """Raised when a sensitive task must not run because restore failed."""
 
-
-def _norm(name):
-    return str(name).lower().replace("_", "").replace(" ", "")
-
-
-_SENSITIVE_NORM = {_norm(x) for x in SENSITIVE_TASKS}
-_SENSITIVE_PREFIX_NORM = tuple(_norm(x) for x in SENSITIVE_PREFIXES)
 
 _ALIASES = None
 
@@ -122,10 +108,13 @@ def _resolve(name):
     return _aliases().get(_norm(name), str(name))
 
 
+def _is_manual_daemon(command):
+    # Match the standalone click helper only, never OpsiDaemon.
+    return _norm(command) in ("daemon", "半自动点击")
+
+
 def _is_sensitive(name):
-    resolved = _resolve(name)
-    norm = _norm(resolved)
-    return norm in _SENSITIVE_NORM or norm.startswith(_SENSITIVE_PREFIX_NORM)
+    return is_sensitive(_resolve(name))
 
 
 def load_config():
@@ -175,7 +164,7 @@ def load_config():
 
 def decide(command, cfg):
     """Return 'apply', 'restore' or None."""
-    if not cfg.get("Enable", True):
+    if not cfg.get("Enable", True) or _is_manual_daemon(command):
         return None
     name = _resolve(command)
     # Hard safety: sensitive tasks never get the modifier, even if the user
@@ -551,6 +540,8 @@ class _TaskWatchdog(threading.Thread):
         return self._stop_event.wait(seconds)
 
     def _desired_now(self, cfg):
+        if _is_manual_daemon(self.command):
+            return None, True
         if cfg.get("Instance") and _norm(cfg["Instance"]) != _norm(self.config_name):
             return "restore", True
         if not cfg.get("Enable", True):
@@ -757,6 +748,9 @@ def _install_midtask_hooks():
 
 
 def _run_midtask(obj, original, *args, **kwargs):
+    # Wrappers may still be installed if the worker handled a previous task.
+    if _is_manual_daemon(_CURRENT_TASK):
+        return original(obj, *args, **kwargs)
     config_name = _CURRENT_CONFIG
     try:
         cfg = getattr(obj, "config", None)
@@ -869,6 +863,13 @@ def on_task_start(config_name, command, serial=None, package=None):
     mode = None
     restore_done = False
     try:
+        if _is_manual_daemon(command):
+            _stop_watchdog(config_name)
+            _CURRENT_CONFIG = config_name
+            _CURRENT_TASK = command
+            logger.info("GGModifier: daemon uses manual controls only")
+            return result
+
         cfg = load_config()
         result["dry_run"] = bool(cfg.get("DryRun", False))
         if cfg.get("Instance") and _norm(cfg["Instance"]) != _norm(config_name):
@@ -992,6 +993,8 @@ def on_task_end(config_name, command):
     global _CURRENT_TASK
     try:
         _stop_watchdog(config_name)
+        if _is_manual_daemon(command):
+            return
         cfg = load_config()
         if cfg.get("DryRun", False):
             return

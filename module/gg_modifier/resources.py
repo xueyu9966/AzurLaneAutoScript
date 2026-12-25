@@ -36,9 +36,7 @@ RE_OCR = re.compile(
 )
 RE_LOG_NAME = re.compile(r"^\d{4}-\d{2}-\d{2}_(.+)\.txt$")
 
-# Current CN top bar layout (1280x720).  ALAS's built-in OCR_OIL/OCR_COIN
-# coordinates are for an older layout; these are used only as a fallback when
-# the standard OCR returns 0.
+# Current CN top bar layout (1280x720). ALAS Digit crops both regions from the same frame.
 CUSTOM_OIL_AREA = (548, 23, 622, 51)
 CUSTOM_COIN_AREA = (715, 23, 798, 51)
 
@@ -108,13 +106,41 @@ def parse_log_text(text, config_name, pending=None):
     return records
 
 
+def log_blocks(stream, limit=64 * 1024, include_partial=False):
+    """Yield (next byte offset, text) for whole lines. Leave a partial final line for the next poll."""
+    while True:
+        block = stream.read(limit)
+        if not block:
+            return
+        end = len(block) if include_partial and len(block) < limit else block.rfind(b"\n") + 1
+        if not end:
+            if len(block) < limit:
+                return
+            # A single oversized non-OCR line must not grow an unbounded buffer.
+            while block and not block.endswith(b"\n"):
+                block = stream.readline(limit)
+            if not block:
+                return
+            yield stream.tell(), ""
+            continue
+        if end != len(block):
+            stream.seek(end - len(block), os.SEEK_CUR)
+        data = block[:end]
+        yield stream.tell(), data.decode("utf-8", errors="replace") if b"[OCR_" in data else ""
+        if len(block) < limit:
+            return
+
+
 def parse_log_file(path, config_name=None):
     config_name = config_name or config_from_path(path)
     if not config_name:
         return []
     try:
-        with open(path, "r", encoding="utf-8", errors="replace") as f:
-            return parse_log_text(f.read(), config_name)
+        with open(path, "rb") as f:
+            pending, rows = {}, []
+            for _, text in log_blocks(f, include_partial=True):
+                rows.extend(parse_log_text(text, config_name, pending))
+            return rows
     except OSError:
         return []
 
@@ -247,7 +273,7 @@ def log_files(days=3, log_dir=None):
 
 
 def _custom_ocr(image):
-    """Fallback top-bar OCR for the current game UI layout."""
+    """Top-bar OCR for the current game UI layout."""
     try:
         from module.ocr.ocr import Digit
 
@@ -263,12 +289,8 @@ def _custom_ocr(image):
                 int(round(area[3] * sy)),
             )
 
-        oil = Digit(
-            scale(CUSTOM_OIL_AREA), name="OCR_OIL_CUSTOM",
-            letter=(255, 255, 255), threshold=128,
-        ).ocr(image)
-        coin = Digit(
-            scale(CUSTOM_COIN_AREA), name="OCR_COIN_CUSTOM",
+        oil, coin = Digit(
+            [scale(CUSTOM_OIL_AREA), scale(CUSTOM_COIN_AREA)], name="OCR_RESOURCE_PAIR",
             letter=(255, 255, 255), threshold=128,
         ).ocr(image)
         if 0 < oil < 1000000 and 0 < coin < 100000000:
@@ -278,13 +300,43 @@ def _custom_ocr(image):
     return 0, 0
 
 
-def snapshot_from_device(config, device, config_name, source="goto_main"):
-    """Use the current top-bar OCR after ALAS returns to the main page.
+def _main_page_pair(device):
+    """Only shortcut the known main page layout. Never cache a screenshot."""
+    try:
+        if tuple(device.image.shape[:2]) != (720, 1280):
+            return None
+        first = _custom_ocr(device.image)
+        if not (0 < first[0] <= OIL_MAX and 0 < first[1] < 100000000):
+            return None
+        device.screenshot()
+        if tuple(device.image.shape[:2]) == (720, 1280) and _custom_ocr(device.image) == first:
+            return first
+    except Exception:
+        pass
+    return None
 
-    The standard ALAS OCR works for oil; the custom areas are only a fallback
-    for the stale coin area.  Reject values above the in-game oil cap, because
-    a misread oil value must never trigger the auto-farm logic.
-    """
+
+def _standard_pair(config, device):
+    oil = coin = 0
+    try:
+        from module.campaign.campaign_status import CampaignStatus
+
+        status = CampaignStatus(config=config, device=device)
+        oil = status.get_oil(skip_first_screenshot=True)
+        coin = status.get_coin(skip_first_screenshot=True)
+    except Exception:
+        pass
+    if oil <= 0 or oil > OIL_MAX or coin <= 0:
+        custom_oil, custom_coin = _custom_ocr(device.image)
+        if oil <= 0 or oil > OIL_MAX:
+            oil = custom_oil
+        if coin <= 0:
+            coin = custom_coin
+    return oil, coin
+
+
+def snapshot_from_device(config, device, config_name, source="goto_main"):
+    """Use two matching main-page readings, otherwise keep the existing fallback."""
     try:
         from module.logger import logger
     except Exception:
@@ -297,25 +349,15 @@ def snapshot_from_device(config, device, config_name, source="goto_main"):
     try:
         for attempt in range(2):
             try:
-                device.screenshot()
+                # goto_main has just verified the main page. Reuse its frame as
+                # the first sample, request a fresh one for confirmation or retry.
+                if attempt or source != "goto_main" or getattr(device, "image", None) is None:
+                    device.screenshot()
             except Exception:
                 time.sleep(1)
                 continue
-            oil = coin = 0
-            try:
-                from module.campaign.campaign_status import CampaignStatus
-
-                status = CampaignStatus(config=config, device=device)
-                oil = status.get_oil(skip_first_screenshot=True)
-                coin = status.get_coin(skip_first_screenshot=True)
-            except Exception:
-                pass
-            if oil <= 0 or oil > OIL_MAX or coin <= 0:
-                custom_oil, custom_coin = _custom_ocr(device.image)
-                if oil <= 0 or oil > OIL_MAX:
-                    oil = custom_oil
-                if coin <= 0:
-                    coin = custom_coin
+            pair = _main_page_pair(device) if source == "goto_main" else None
+            oil, coin = pair or _standard_pair(config, device)
             if 0 < oil <= OIL_MAX and coin > 0:
                 record = {
                     "time": now_str(),
