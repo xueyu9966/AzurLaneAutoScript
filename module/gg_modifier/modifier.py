@@ -2,7 +2,10 @@
 
 Reads ./config/gg_modifier/settings.json (shared with the control panel).
 
-Modes:
+Regular Daemon (半自动点击) leaves the multiplier entirely to the user,
+including task entry, retirement/enhancement and exit. OpsiDaemon is separate.
+
+Modes for other tasks:
     always_on   - ensure applied before every task
     always_off  - ensure restored before every task
     auto        - per-task switches; Tasks[name] == true -> apply,
@@ -122,6 +125,11 @@ def _resolve(name):
     return _aliases().get(_norm(name), str(name))
 
 
+def _is_manual_daemon(command):
+    # Match the standalone click helper only, never OpsiDaemon.
+    return _norm(command) in ("daemon", "半自动点击")
+
+
 def _is_sensitive(name):
     resolved = _resolve(name)
     norm = _norm(resolved)
@@ -175,7 +183,7 @@ def load_config():
 
 def decide(command, cfg):
     """Return 'apply', 'restore' or None."""
-    if not cfg.get("Enable", True):
+    if not cfg.get("Enable", True) or _is_manual_daemon(command):
         return None
     name = _resolve(command)
     # Hard safety: sensitive tasks never get the modifier, even if the user
@@ -551,6 +559,8 @@ class _TaskWatchdog(threading.Thread):
         return self._stop_event.wait(seconds)
 
     def _desired_now(self, cfg):
+        if _is_manual_daemon(self.command):
+            return None, True
         if cfg.get("Instance") and _norm(cfg["Instance"]) != _norm(self.config_name):
             return "restore", True
         if not cfg.get("Enable", True):
@@ -757,6 +767,9 @@ def _install_midtask_hooks():
 
 
 def _run_midtask(obj, original, *args, **kwargs):
+    # Wrappers may still be installed if the worker handled a previous task.
+    if _is_manual_daemon(_CURRENT_TASK):
+        return original(obj, *args, **kwargs)
     config_name = _CURRENT_CONFIG
     try:
         cfg = getattr(obj, "config", None)
@@ -869,6 +882,13 @@ def on_task_start(config_name, command, serial=None, package=None):
     mode = None
     restore_done = False
     try:
+        if _is_manual_daemon(command):
+            _stop_watchdog(config_name)
+            _CURRENT_CONFIG = config_name
+            _CURRENT_TASK = command
+            logger.info("GGModifier: daemon uses manual controls only")
+            return result
+
         cfg = load_config()
         result["dry_run"] = bool(cfg.get("DryRun", False))
         if cfg.get("Instance") and _norm(cfg["Instance"]) != _norm(config_name):
@@ -992,6 +1012,8 @@ def on_task_end(config_name, command):
     global _CURRENT_TASK
     try:
         _stop_watchdog(config_name)
+        if _is_manual_daemon(command):
+            return
         cfg = load_config()
         if cfg.get("DryRun", False):
             return
