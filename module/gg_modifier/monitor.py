@@ -21,19 +21,22 @@ import urllib.request
 ALAS = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 sys.path.insert(0, ALAS)
 from module.gg_modifier.runtime_lock import file_lock
+from module.gg_modifier.task_rules import is_sensitive
 
 LOG_DIR = os.path.join(ALAS, "log")
 CONFIG = "alas小开"
 OUT_DEFAULT = os.path.join(ALAS, "config", "gg_modifier", "monitor.log")
 WHITELIST = {
-    "Main", "Main2", "Main3",
+    "Main", "Main2", "Main3", "Hard",
     "Event", "Event2", "EventA", "EventB", "EventC", "EventD", "EventSp",
 }
 
 started = time.time()
 events = 0
-errors = []
-violations = []
+errors = 0
+incident = None
+last_start = None
+last_sample_key = None
 starts = 0
 ends = 0
 applies = 0
@@ -65,7 +68,7 @@ def api(port, path, timeout=10):
 
 def panel():
     try:
-        return api(22333, "/api/state?config=" + urllib.parse.quote(CONFIG), timeout=20)
+        return api(22333, "/api/state?config=" + urllib.parse.quote(CONFIG) + "&compact=1", timeout=20)
     except Exception:
         return None
 
@@ -77,53 +80,117 @@ def control():
         return None
 
 
+def expected_task(task, cfg):
+    """Keep an independent ceiling even if the panel has extra boxes checked."""
+    if not task or task not in WHITELIST or is_sensitive(task):
+        return False
+    if not cfg.get("Enable", True) or cfg.get("DryRun") or cfg.get("Instance") not in (None, "", CONFIG):
+        return False
+    mode = cfg.get("Mode", "auto")
+    if mode == "always_on":
+        return True
+    if mode != "auto":
+        return False
+    if "Tasks" not in cfg:  # Older panel without switch information.
+        return task != "Hard"
+    return (cfg.get("Tasks") or {}).get(task) is True
+
+
+def near_edge(alas, sampled_at):
+    if alas.get("crossed_edge"):
+        return True
+    try:
+        age = datetime.fromisoformat(sampled_at) - datetime.fromisoformat(alas["edge_at"])
+        return -1 < age.total_seconds() <= 6
+    except (KeyError, TypeError, ValueError):
+        return False
+
+
+def update_incident(key, mode, task, value, alive, boundary, sampled_at):
+    """Retain one open episode. Never infer recovery from a missing observation."""
+    global incident
+    if incident and incident["key"] != key:
+        confirmed = mode == "restored"
+        log("INCIDENT {} opened={} task={} next={} next_task={}".format(
+            "resolved" if confirmed else "unconfirmed", incident["opened"],
+            incident["task"] or "-", mode or "unavailable", task or "-"))
+        incident = None
+    if key is None:
+        return
+    if incident is not None:
+        if not incident["confirmed"]:
+            incident["confirmed"] = True
+            if key[0] == "empty":
+                log("VIOLATION: memory applied {} with no active task on consecutive polls "
+                    "scheduler={} opened={}".format(value, alive, incident["opened"]))
+            else:
+                log("INCIDENT persists task={} opened={}".format(task, incident["opened"]))
+        return
+    incident = {"key": key, "task": task, "opened": sampled_at,
+                "confirmed": key[0] != "empty" and not boundary}
+    note = " transition=pending" if boundary else ""
+    if key[0] == "empty":
+        log("SUSPECT memory applied {} with no active task scheduler={}{}".format(value, alive, note))
+    else:
+        log(f"VIOLATION: memory applied {value} while non-whitelisted task `{task}` is running{note}")
+
+
 def check_state():
-    """Poll panel + control APIs; log notable changes."""
-    global last_mem, last_mem_line, last_task, last_alive, violations
+    """Poll the dashboard and scheduler without performing any repair action."""
+    global last_mem, last_mem_line, last_task, last_alive, last_sample_key
     state = panel()
-    if state is None:
+    ctrl = control()
+    alive = None
+    if ctrl:
+        alive = (ctrl.get("instances") or {}).get(CONFIG, {}).get("alive")
+    if not state or state.get("selected", CONFIG) != CONFIG:
         if last_mem_line != "panel-down":
             log("PANEL unavailable")
             last_mem_line = "panel-down"
         state = {}
     mem = state.get("memory") or {}
     alas = state.get("alas") or {}
-    mode = mem.get("mode")
-    value = mem.get("value")
+    mode, value = mem.get("mode"), mem.get("value")
     task = alas.get("task")
-    last_task = task
-    last_mem = mode
+    last_task, last_mem = task, mode
+    sample_time = state.get("time") or time.strftime("%Y-%m-%d %H:%M:%S")
+    started_at = alas.get("task_started_at")
+    if not started_at and task and last_start and last_start[0] == task:
+        started_at = last_start[1]
+    pid = (state.get("game") or {}).get("pid")
     line = f"MEM {mode} value={value} task={task or '-'}"
-    if state and line != last_mem_line:
+    sample_key = (line, pid, started_at if task else None, mem.get("reason"))
+    if state and sample_key != last_sample_key:
         log(line)
         last_mem_line = line
-    if mode == "applied" and task and task not in WHITELIST:
-        key = (task, value)
-        if key not in violations:
-            violations.append(key)
-            log(
-                f"VIOLATION: memory applied {value} while "
-                f"non-whitelisted task `{task}` is running"
-            )
-    if mode in ("mixed", "error"):
-        log(f"STATE {mode}: {json.dumps(mem, ensure_ascii=False)}")
-    ctrl = control()
-    alive = None
-    if ctrl:
-        alive = (ctrl.get("instances") or {}).get(CONFIG, {}).get("alive")
+        if mode in ("mixed", "error"):
+            log(f"STATE {mode}: {json.dumps(mem, ensure_ascii=False)[:512]}")
+        if mode == "unknown":
+            log("STATE unknown reason={}".format(mem.get("reason") or "no_current_record"))
+    last_sample_key = sample_key if state else None
+    key = None
+    if mode == "applied":
+        if task and not expected_task(task, state.get("config") or {}):
+            key = ("unexpected", CONFIG, task, started_at, pid, value)
+        elif not task or alive is False:
+            key = ("empty", CONFIG, pid, value)
+    update_incident(key, mode, task, value, alive, near_edge(alas, sample_time), sample_time)
     if alive != last_alive:
         log(f"SCHEDULER alive={alive}")
         last_alive = alive
 
 
 def record_event(line):
-    global starts, ends, events, applies, restores
+    global starts, ends, events, applies, restores, errors, last_start
     stamp = line[:23]
     if "Scheduler: Start task" in line:
         starts += 1
-        log("TASK START " + line.split("Scheduler: Start task", 1)[1].strip(), stamp)
+        label = line.split("Scheduler: Start task", 1)[1].strip()
+        last_start = (label.strip("`"), stamp)
+        log("TASK START " + label, stamp)
     elif "Scheduler: End task" in line:
         ends += 1
+        last_start = None
         log("TASK END   " + line.split("Scheduler: End task", 1)[1].strip(), stamp)
     elif "Wait until" in line and "for task" in line:
         log("WAIT " + line.split("Wait until", 1)[1].strip(), stamp)
@@ -138,8 +205,7 @@ def record_event(line):
         marker in line
         for marker in ("ERROR", "CRITICAL", "Traceback", "Task failed")
     ):
-        if len(errors) < 500:
-            errors.append(line.strip())
+        errors += 1
         log("ERR " + line.strip(), stamp)
 
 
@@ -202,7 +268,16 @@ def read_logs(directory, cursor, consume, checkpoint):
                 offset = 0
             stream.seek(offset)
             while True:
-                raw = stream.readline()
+                raw = stream.readline(65536)
+                if len(raw) == 65536 and not raw.endswith(b"\n"):
+                    # Ignore an oversized diagnostic payload, but do not read its
+                    # continuation as a second event. Retry incomplete rows later.
+                    tail = stream.readline(65536)
+                    while tail and not tail.endswith(b"\n"):
+                        tail = stream.readline(65536)
+                    if not tail:
+                        break
+                    raw = raw[:1024] + b" [truncated]\n"
                 if not raw.endswith(b"\n"):
                     break
                 line = raw.decode("utf-8", errors="replace").rstrip()
@@ -234,7 +309,7 @@ def main():
             next_heartbeat = now + args.heartbeat
         time.sleep(args.poll)
     log("SUMMARY starts={} ends={} gg_events={} applies={} restores={} errors={}".format(
-        starts, ends, events, applies, restores, len(errors)))
+        starts, ends, events, applies, restores, errors))
 
 
 def supervise():

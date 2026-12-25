@@ -40,6 +40,7 @@ import time
 
 from module.logger import logger
 from . import alas_gg
+from .task_rules import SENSITIVE_TASKS, SENSITIVE_PREFIXES, normalize as _norm, is_sensitive
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ALAS_ROOT = os.path.abspath(os.path.join(HERE, "..", ".."))
@@ -54,17 +55,6 @@ DEFAULT_TASKS_ON = [
     "Main", "Main2", "Main3",
     "Event", "Event2", "EventA", "EventB", "EventC", "EventD", "EventSp",
 ]
-
-# Tasks that read ship attributes / fleet power, or that modify ships.
-# They are restored even if they are accidentally added to "Tasks".
-# The daily hard sorties are not among them: they are farm runs like the
-# main stages, and the user wants them multiplied.
-SENSITIVE_TASKS = [
-    "Exercise", "Guild", "Daily", "Meowfficer", "Awaken",
-    "Shipyard", "Tactical", "Hospital", "Restart", "Start", "GotoMain",
-    "EventShop", "EventStory",
-]
-SENSITIVE_PREFIXES = ["Opsi", "Raid", "Coalition"]
 
 WATCHDOG_INTERVAL = 15.0       # seconds between checks
 WATCHDOG_MAX_BACKOFF = 120.0   # seconds, after repeated failures
@@ -89,13 +79,6 @@ DEFAULT_CONFIG = {
 class GGModifierUnsafeError(RuntimeError):
     """Raised when a sensitive task must not run because restore failed."""
 
-
-def _norm(name):
-    return str(name).lower().replace("_", "").replace(" ", "")
-
-
-_SENSITIVE_NORM = {_norm(x) for x in SENSITIVE_TASKS}
-_SENSITIVE_PREFIX_NORM = tuple(_norm(x) for x in SENSITIVE_PREFIXES)
 
 _ALIASES = None
 
@@ -131,9 +114,7 @@ def _is_manual_daemon(command):
 
 
 def _is_sensitive(name):
-    resolved = _resolve(name)
-    norm = _norm(resolved)
-    return norm in _SENSITIVE_NORM or norm.startswith(_SENSITIVE_PREFIX_NORM)
+    return is_sensitive(_resolve(name))
 
 
 def load_config():
