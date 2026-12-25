@@ -30,3 +30,27 @@ assert.match(label.textContent,/强制还原/);
 assert.match(count.textContent,/1 项受保护/);
 assert.equal(box.checked,true);
 console.log("Panel status, switching, stale game and protection indicators passed.");
+
+ctx.renderStatus({memory:{mode:"applied",value:2}, alas:{running:true,task:"Daemon"}});
+assert.equal(els.stTask.textContent, "半自动点击 · 倍率手控");
+ctx.renderStatus({memory:{mode:"restored"}, alas:{running:true,task:"OpsiDaemon"}});
+assert.doesNotMatch(els.stTask.textContent,/倍率手控/);
+ctx.state = {task_groups:{"出战/活动":["Main","Daemon"],"大世界":["OpsiDaemon"]},
+  task_names:{Daemon:"半自动点击", OpsiDaemon:"大世界半自动"}};
+ctx.esc = t => t;
+ctx.draftTasks = {Main:true, Daemon:true, daemon:true, 半自动点击:true, OpsiDaemon:true};
+ctx.currentSettings = {};
+ctx.document = {querySelectorAll:()=>[],querySelector:()=>({value:"auto"})};
+ctx.$("taskList").querySelectorAll = () => [];
+vm.runInNewContext(script.slice(script.indexOf("const EXCLUDE_TASKS"), script.indexOf("function updateModeUI(")),ctx);
+for (const groups of [ctx.state.task_groups,{"出战/活动":["Main"]},{}]) {
+  ctx.state.task_groups = groups;
+  ctx.renderTaskList();
+  const rendered = els.taskList.innerHTML;
+  assert.equal((rendered.match(/data-policy="manual"/g)||[]).length,1);
+  assert.match(rendered,/半自动点击 daemon 手动 手控/);
+  assert.match(rendered,/data-task="OpsiDaemon"/);
+  assert.doesNotMatch(rendered,/data-task="Daemon"/);
+  assert.deepEqual(Object.keys(ctx.collectConfig().Tasks).sort(), ["Main","OpsiDaemon"]);
+}
+console.log("Daemon listed once with manual policy. OpsiDaemon stays independent.");
